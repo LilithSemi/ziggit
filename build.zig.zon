@@ -4,8 +4,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zurl = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/zurl.git#c6bc1285ac8b2f6f663af293932cd32238df3981",
-            .hash = "zurl-0.1.0-eM4POeVAkgBykz7t3Qn7bBP_EKvaDsSMe5LIzGWImhVn",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/zurl.git#f5f3812390d91d7a32e9550979b14aee079ed497",
+            .hash = "zurl-0.1.0-eM4POZFKkgCf3AD6G_gA__-ywh1aqW-8cBF5AQBDQXrM",
         },
     },
     .paths = .{""},

@@ -174,6 +174,8 @@ pub const Ssh = struct {
         /// No default and no bypass. A caller must decide host key trust.
         verifier: HostKeyVerifier,
         verifier_ctx: ?*anyopaque = null,
+        /// Receives the reason when `open` is refused for a host key or key file fault.
+        diag: ?*?Diagnostic = null,
     };
 
     /// Dials `url` (`ssh://user@host[:port]/path`), checks the host key,
@@ -275,7 +277,13 @@ pub const Ssh = struct {
             },
             .stall = .{ .duration = .{ .raw = .fromSeconds(options.stall_timeout_s), .clock = .awake } },
             .stderr = .{ .ctx = state, .write = showStderr },
-        }) catch |err| return mapClientError(err);
+        }) catch |err| {
+            var msg_buf: [512]u8 = undefined;
+            if (openFailureMessage(&msg_buf, err, state.client.host_key_refusal, key_location.path)) |msg| {
+                recordMessage(gpa, ssh.diag, msg);
+            }
+            return mapClientError(err);
+        };
         errdefer state.client.close();
 
         const env_buf = gpa.alloc(u8, git_protocol_name.len + git_protocol_value.len + zurl_ssh.connection.max_control_bytes) catch
@@ -578,10 +586,39 @@ fn recordMessage(gpa: Allocator, diag: ?*?Diagnostic, msg: []const u8) void {
     core.report(diag, gpa, .{ .kind = .io, .path = null, .detail = detail });
 }
 
+/// Text for the faults of `Client.open` that a bare error code cannot
+/// explain, or null for any other fault. The text lives in `buf` or is static.
+fn openFailureMessage(
+    buf: []u8,
+    err: zurl_ssh.Client.Error,
+    refusal: ?zurl_ssh.algorithms.Refusal,
+    key_path: ?[]const u8,
+) ?[]const u8 {
+    return switch (err) {
+        error.NoCommonHostKeyAlgorithm => if (refusal) |r|
+            std.fmt.bufPrint(
+                buf,
+                "the server offers {s} and zurl refuses it, because {s}",
+                .{ r.algorithm, r.reason },
+            ) catch "the server offers a host key algorithm that zurl refuses"
+        else
+            null,
+        error.HostKeyUnknown => "the host key is not in known_hosts",
+        error.HostKeyChanged => "the host key does not match the known_hosts record, and ziggit does not update it",
+        error.HostKeyOtherTypeKnown => "known_hosts has a key of another type for this host, so the new key is not trusted. Do not add it with ssh-keyscan",
+        error.PrivateKeyPemEncrypted => std.fmt.bufPrint(
+            buf,
+            "the key file is encrypted PEM, which ziggit cannot read. Rewrite it with: ssh-keygen -p -f {s}",
+            .{key_path orelse "<file>"},
+        ) catch "the key file is encrypted PEM, which ziggit cannot read. Rewrite it with ssh-keygen -p",
+        else => null,
+    };
+}
+
 /// Maps a fault from `zurl_ssh.Client.open` onto this project's taxonomy.
 ///
-/// **`open` carries no `diag` parameter**, so none of these carries
-/// detail text; only the error code says which. `PrivateKeyAlgorithmUnsupported`
+/// The error code carries no detail text. `openFailureMessage` supplies it
+/// where a fault needs it. `PrivateKeyAlgorithmUnsupported`
 /// covers the caller's own key (a DSA or ECDSA key); `NoCommonHostKeyAlgorithm`
 /// covers the server's (it offered no Ed25519 or RSA SHA-2 host key, for
 /// example a SHA-1 only server). Both are `UnsupportedKeyType`.
@@ -590,7 +627,9 @@ fn mapClientError(err: zurl_ssh.Client.Error) Error {
         error.OutOfMemory => error.OutOfMemory,
         error.PrivateKeyAlgorithmUnsupported => error.UnsupportedKeyType,
         error.NoCommonHostKeyAlgorithm => error.UnsupportedKeyType,
-        error.PrivateKeyPemEncrypted => error.AuthFailed,
+        error.PrivateKeyPemEncrypted => error.UnsupportedKeyType,
+        error.PrivateKeyRsaSizeUnsupported => error.UnsupportedKeyType,
+        error.HostKeyRsaModulusTooSmall, error.HostKeyRsaModulusTooLarge => error.HostKeyRejected,
         error.PrivateKeyInconsistent => error.AuthFailed,
         error.TooManySigners => error.AuthFailed,
         error.SignatureAlgorithmMismatch => error.AuthFailed,
@@ -603,7 +642,199 @@ fn mapClientError(err: zurl_ssh.Client.Error) Error {
         error.HostKeyCheckFailed,
         => error.HostKeyRejected,
         error.AuthenticationFailed, error.NoUsableAuthMethod => error.AuthFailed,
-        else => error.NetworkFailed,
+        error.PrivateKeyNotOpenSsh,
+        error.PrivateKeyCountUnsupported,
+        error.PrivateKeyCipherUnsupported,
+        error.PrivateKeyKdfUnsupported,
+        error.PrivateKeyKdfRoundsOutOfRange,
+        error.HostKeyAlgorithmUnsupported,
+        => error.UnsupportedKeyType,
+        error.KeyPathTooLong,
+        error.KeyHomeUnknown,
+        error.KeyFileNotFound,
+        error.KeyFileUnreadable,
+        error.KeyFileTooLong,
+        error.PrivateKeyTooLong,
+        error.PrivateKeyBase64Invalid,
+        error.PrivateKeyMagicWrong,
+        error.PrivateKeyMalformed,
+        error.PrivateKeyKdfFailed,
+        error.PrivateKeyPassphraseRequired,
+        error.PrivateKeyPassphraseWrong,
+        error.PrivateKeyCorrupt,
+        error.PrivateKeyNotCanonical,
+        error.SignatureFailed,
+        error.SignerRefused,
+        error.SignerUnavailable,
+        error.UserNameTooLong,
+        error.UserNameEmpty,
+        error.PasswordTooLong,
+        error.PasswordChangeRequired,
+        error.KeyboardInteractivePromptUnsupported,
+        error.TooManyPrompts,
+        => error.AuthFailed,
+        error.HostKeyAlgorithmMismatch,
+        error.HostKeyMalformed,
+        error.HostKeyNotCanonical,
+        error.HostKeySignatureInvalid,
+        error.HostKeyTooLong,
+        => error.HostKeyRejected,
+        error.NoCommonKexAlgorithm,
+        error.NoCommonCipher,
+        error.NoCommonCompression,
+        error.UnsupportedProtocolVersion,
+        error.ConnectTimeoutUnsupported,
+        error.ReadTimeoutUnsupported,
+        => error.UnsupportedProtocol,
+        error.TlsCertificateNotVerified,
+        error.TlsBadSignatureScheme,
+        error.TlsBadRsaSignatureBitCount,
+        error.TlsCertificateRevoked,
+        error.TlsCrlUntrusted,
+        error.TlsCrlOutOfDate,
+        error.TlsCertificateStatusMissing,
+        error.TlsCertificateStatusInvalid,
+        error.TlsCertificateStatusRevoked,
+        error.UnsupportedCertificateVersion,
+        error.CertificateFieldHasInvalidLength,
+        error.CertificateHostMismatch,
+        error.CertificatePublicKeyInvalid,
+        error.CertificateExpired,
+        error.CertificateFieldHasWrongDataType,
+        error.CertificateIssuerMismatch,
+        error.CertificateNotYetValid,
+        error.CertificateSignatureAlgorithmMismatch,
+        error.CertificateSignatureAlgorithmUnsupported,
+        error.CertificateSignatureInvalid,
+        error.CertificateSignatureInvalidLength,
+        error.CertificateSignatureNamedCurveUnsupported,
+        error.CertificateSignatureUnsupportedBitCount,
+        error.CertificateTimeInvalid,
+        error.CertificateHasUnrecognizedObjectId,
+        error.CertificateHasInvalidBitString,
+        error.CertificateIssuerNotCa,
+        error.CertificateIssuerCannotSignCertificates,
+        error.CertificateNotForServerAuth,
+        error.CertificateNameNotPermitted,
+        error.CertificatePathLengthExceeded,
+        error.CertificateChainTooLong,
+        error.CertificateSignatureAlgorithmWeak,
+        error.CertificatePublicKeyTooWeak,
+        error.CertificateHasDuplicateExtension,
+        => error.TlsVerificationFailed,
+        error.WriteFailed,
+        error.ReadFailed,
+        error.Canceled,
+        error.SystemResources,
+        error.ConnectionResetByPeer,
+        error.SocketUnconnected,
+        error.AccessDenied,
+        error.LockViolation,
+        error.Unexpected,
+        error.EndOfStream,
+        error.DiskQuota,
+        error.NoSpaceLeft,
+        error.NotOpenForWriting,
+        error.NetworkDown,
+        error.ConnectionTimedOut,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.ConnectionRefused,
+        error.AddressFamilyUnsupported,
+        error.FastOpenAlreadyInProgress,
+        error.SocketNotBound,
+        error.EntropyUnavailable,
+        error.InsufficientEntropy,
+        error.OperationTimedOut,
+        error.CouldNotResolveHost,
+        error.CouldNotConnect,
+        error.PeerDisconnected,
+        error.PeerStalled,
+        error.TransferTooSlow,
+        error.TlsConnectionTruncated,
+        => error.NetworkFailed,
+        error.StreamTooLong,
+        error.NonCanonical,
+        error.BufferTooSmall,
+        error.InvalidEncoding,
+        error.IdentityElement,
+        error.WeakPublicKey,
+        error.SignatureVerificationFailed,
+        error.NegativeIntoUnsigned,
+        error.TargetTooSmall,
+        error.InvalidSignature,
+        error.NotSquare,
+        error.TlsAlert,
+        error.TlsBadRecordMac,
+        error.TlsDecodeError,
+        error.TlsRecordOverflow,
+        error.TlsUnexpectedMessage,
+        error.TlsIllegalParameter,
+        error.TlsDecryptFailure,
+        error.TlsDecryptError,
+        error.TlsAlpnOfferInvalid,
+        error.TlsAlpnProtocolNotOffered,
+        error.TlsHostNameTooLong,
+        error.TlsVersionTooLow,
+        error.TlsVersionTooHigh,
+        error.TlsVersionRangeEmpty,
+        error.UpgradeFailed,
+        error.ResolverAttemptsZero,
+        error.ResolverSearchNameTooLong,
+        error.PayloadTooLong,
+        error.LineTooLong,
+        error.NotIdentification,
+        error.IdentificationHasControlByte,
+        error.IdentificationTooLong,
+        error.IdentificationMalformed,
+        error.NoIdentification,
+        error.SoftwareNameInvalid,
+        error.Truncated,
+        error.LengthOutOfRange,
+        error.WrongMessage,
+        error.ReplyHasTrailingBytes,
+        error.TrailingBytes,
+        error.ServerPublicKeyMalformed,
+        error.ServerPublicKeyWeak,
+        error.PacketLengthOutOfRange,
+        error.PacketNotBlockAligned,
+        error.PaddingTooShort,
+        error.PaddingLongerThanPacket,
+        error.EmptyPacket,
+        error.TooManyIdlePackets,
+        error.RekeyBacklogFull,
+        error.KexinitExpected,
+        error.KexinitTooLong,
+        error.KexMessageUnexpected,
+        error.StrictKexViolation,
+        error.ChannelOpenRefused,
+        error.ChannelNumberMismatch,
+        error.ChannelPacketSizeInvalid,
+        error.ChannelWindowInvalid,
+        error.WindowOverflow,
+        error.PeerWindowExceeded,
+        error.PeerDataAfterClose,
+        error.ChannelWindowTooLarge,
+        error.PeerPacketTooLong,
+        error.ChannelUnknown,
+        error.ChannelRequestRefused,
+        error.ChannelClosed,
+        error.ChannelStateInvalid,
+        error.MessageTooLong,
+        error.PacketBoundInvalid,
+        error.ChannelBoundInvalid,
+        error.MethodListTooLong,
+        error.BannerTooLong,
+        error.SessionNotEstablished,
+        error.ServiceRefused,
+        error.ServiceMismatch,
+        error.UnexpectedAuthMessage,
+        error.EmptyAuthPayload,
+        error.PublicKeyOkMismatch,
+        error.PublicKeyAcceptedUnproven,
+        error.TooManyAuthRounds,
+        error.TooManyBanners,
+        => error.ProtocolError,
     };
 }
 
@@ -1139,4 +1370,120 @@ test "an scp-like url with no user is refused rather than guessed at" {
     try testing.expectError(error.ProtocolError, parseUrl("git@:work/repo.git"));
     // A host and a user but no path at all.
     try testing.expectError(error.ProtocolError, parseUrl("git@example.com:"));
+}
+
+test "mapClientError keeps permanent faults apart from network faults" {
+    const permanent = [_]struct { zurl_ssh.Client.Error, Error }{
+        .{ error.HostKeyRsaModulusTooSmall, error.HostKeyRejected },
+        .{ error.HostKeyRsaModulusTooLarge, error.HostKeyRejected },
+        .{ error.PrivateKeyRsaSizeUnsupported, error.UnsupportedKeyType },
+        .{ error.PrivateKeyPemEncrypted, error.UnsupportedKeyType },
+        .{ error.PrivateKeyNotOpenSsh, error.UnsupportedKeyType },
+        .{ error.KeyFileNotFound, error.AuthFailed },
+        .{ error.PrivateKeyPassphraseRequired, error.AuthFailed },
+        .{ error.NoCommonKexAlgorithm, error.UnsupportedProtocol },
+        .{ error.StrictKexViolation, error.ProtocolError },
+        .{ error.CertificateExpired, error.TlsVerificationFailed },
+    };
+    for (permanent) |row| {
+        try testing.expectEqual(row[1], mapClientError(row[0]));
+        try testing.expect(!transport_mod.isTransient(mapClientError(row[0])));
+    }
+
+    const network = [_]zurl_ssh.Client.Error{
+        error.ConnectionRefused,
+        error.ConnectionResetByPeer,
+        error.CouldNotConnect,
+        error.CouldNotResolveHost,
+        error.EndOfStream,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.OperationTimedOut,
+    };
+    for (network) |err| {
+        try testing.expectEqual(error.NetworkFailed, mapClientError(err));
+    }
+}
+
+test "openFailureMessage names the reason for each refusal" {
+    var buf: [512]u8 = undefined;
+
+    const refusal: zurl_ssh.algorithms.Refusal = .{ .algorithm = "ssh-rsa", .reason = "SHA-1 signatures are broken" };
+    const text = openFailureMessage(&buf, error.NoCommonHostKeyAlgorithm, refusal, null).?;
+    try testing.expectEqualStrings(
+        "the server offers ssh-rsa and zurl refuses it, because SHA-1 signatures are broken",
+        text,
+    );
+    try testing.expect(openFailureMessage(&buf, error.NoCommonHostKeyAlgorithm, null, null) == null);
+
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyUnknown, null, null).?, "not in known_hosts") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyChanged, null, null).?, "does not match") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyOtherTypeKnown, null, null).?, "ssh-keyscan") != null);
+    try testing.expectEqualStrings(
+        "the key file is encrypted PEM, which ziggit cannot read. Rewrite it with: ssh-keygen -p -f /k/id_rsa",
+        openFailureMessage(&buf, error.PrivateKeyPemEncrypted, null, "/k/id_rsa").?,
+    );
+    try testing.expect(openFailureMessage(&buf, error.ConnectionRefused, null, null) == null);
+}
+
+test "a server that offers only SHA-1 ssh-rsa is refused with the reason recorded" {
+    const gpa = testing.allocator;
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{ .host_key_names = "ssh-rsa", .rsa_host_key = true });
+    defer server.stop();
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{ .verifier = acceptAllVerifier, .diag = &diag });
+    try testing.expectError(error.UnsupportedKeyType, result);
+    try testing.expect(diag != null);
+    try testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "the server offers ssh-rsa and zurl refuses it") != null);
+}
+
+test "a host key missing from known_hosts is recorded as unknown" {
+    const gpa = testing.allocator;
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{});
+    defer server.stop();
+
+    var known: TestKeyFile = undefined;
+    try known.init("known_hosts", "");
+    defer known.deinit();
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{
+        .verifier = acceptAllVerifier,
+        .known_hosts_path = known.path(),
+        .diag = &diag,
+    });
+    try testing.expectError(error.HostKeyRejected, result);
+    try testing.expect(diag != null);
+    try testing.expectEqualStrings("the host key is not in known_hosts", diag.?.detail.?);
 }
