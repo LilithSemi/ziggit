@@ -26,10 +26,6 @@ pub const Credential = union(enum) {
     /// A library that reaches for the environment behind a caller's back
     /// defeats a curated environment, which is the case this project's
     /// main consumer runs in.
-    ///
-    /// The agent does the signing, so this needs no RSA signer of our own.
-    /// RSA remains a limit on HOST KEY verification alone; see
-    /// `UnsupportedKeyType`.
     ssh_agent: struct { socket_path: []const u8 },
 };
 

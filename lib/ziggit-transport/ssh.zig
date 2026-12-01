@@ -127,7 +127,7 @@ const State = struct {
     /// Allocated rather than held by value: `zurl_ssh.AgentClient` is tens
     /// of kilobytes and **must not move once `connect` has run**, and it
     /// is only worth that space on the sessions that use it. `Client`
-    /// borrows the `Signer` this hands out for the whole session, so it
+    /// borrows the signers this hands out for the whole session, so it
     /// must outlive the client and is closed after it in `deinit`.
     agent: ?*zurl_ssh.AgentClient,
     checker: ?zurl_ssh.knownhosts.Checker,
@@ -157,7 +157,7 @@ pub const Ssh = struct {
     state: *State,
 
     /// Decides whether `key`, of `key_type` (the wire algorithm name, e.g.
-    /// `"ssh-ed25519"`), belongs to `host`. True trusts it.
+    /// `"ssh-ed25519"` or `"ssh-rsa"`), belongs to `host`. True trusts it.
     pub const HostKeyVerifier = *const fn (
         ctx: ?*anyopaque,
         host: []const u8,
@@ -239,15 +239,15 @@ pub const Ssh = struct {
         else
             .{ .ctx = state, .decide = callerVerifierDecide };
 
-        // Connected and asked for an identity BEFORE the client dials, so
+        // Connected and asked for its identities BEFORE the client dials, so
         // an agent that is missing or holds no usable key is reported
         // without first spending a round trip on the git host.
         //
-        // The order of these two calls is load bearing: `signer()` answers
-        // null until `selectIdentity` has run, and a null signer is not an
-        // error, it is "sign with a key file" instead. Reversing them
-        // would silently fall back rather than fault.
-        var agent_signer: ?zurl_ssh.signer.Signer = null;
+        // The order of these two calls is load bearing: `signers()` answers
+        // an empty slice until `listIdentities` has run, and no signers is
+        // not an error, it is "sign with a key file" instead. Reversing
+        // them would silently fall back rather than fault.
+        var agent_signers: []const zurl_ssh.signer.Signer = &.{};
         if (agent_socket) |socket_path| {
             const agent = gpa.create(zurl_ssh.AgentClient) catch return error.OutOfMemory;
             agent.connect(io, socket_path, .{}) catch {
@@ -255,18 +255,18 @@ pub const Ssh = struct {
                 return error.SshAgentUnavailable;
             };
             state.agent = agent;
-            _ = agent.selectIdentity() catch |err| switch (err) {
+            _ = agent.listIdentities() catch |err| switch (err) {
                 error.NoUsableIdentity => return error.NoUsableAgentKey,
                 else => return error.SshAgentUnavailable,
             };
-            agent_signer = agent.signer();
+            agent_signers = agent.signers();
         }
 
         state.client.open(gpa, io, .{
             .peer = .{ .host = state.host, .port = parsed.port },
             .verifier = verifier,
             .user = parsed.user,
-            .signer = agent_signer,
+            .signers = agent_signers,
             .key_location = key_location,
             .key_passphrase = key_passphrase,
             .key_required = key_required,
@@ -308,7 +308,7 @@ pub const Ssh = struct {
     }
 
     pub fn deinit(s: *Ssh) void {
-        // The client first: it borrows the agent's `Signer` for the
+        // The client first: it borrows the agent's signers for the
         // whole session, so the agent has to outlive it.
         s.state.client.close();
         if (s.state.agent) |a| {
@@ -405,9 +405,9 @@ pub const Ssh = struct {
 };
 
 /// Wraps the caller's `HostKeyVerifier` as a `zurl_ssh.hostkey.Verifier`,
-/// for when `SshOptions.known_hosts_path` is null. Reached only for a
-/// `ssh-ed25519` key: `zurl_ssh` refuses every other type during
-/// negotiation, before any `Verifier` is ever asked.
+/// for when `SshOptions.known_hosts_path` is null. Reached for an
+/// `ssh-ed25519` or `ssh-rsa` key: `zurl_ssh` refuses every other type
+/// during negotiation, before any `Verifier` is ever asked.
 fn callerVerifierDecide(
     ctx: ?*anyopaque,
     peer: zurl_ssh.hostkey.Peer,
@@ -415,7 +415,7 @@ fn callerVerifierDecide(
     blob: []const u8,
 ) zurl_ssh.hostkey.TrustError!void {
     const state: *State = @ptrCast(@alignCast(ctx.?));
-    const key_type = zurl_ssh.hostkey.name(key.algorithm());
+    const key_type = zurl_ssh.hostkey.keyTypeName(key.keyType());
     const accepted = state.ssh_options.verifier(state.ssh_options.verifier_ctx, peer.host, key_type, blob);
     if (!accepted) return error.HostKeyRejected;
 }
@@ -582,19 +582,24 @@ fn recordMessage(gpa: Allocator, diag: ?*?Diagnostic, msg: []const u8) void {
 ///
 /// **`open` carries no `diag` parameter**, so none of these carries
 /// detail text; only the error code says which. `PrivateKeyAlgorithmUnsupported`
-/// covers the caller's own key (an RSA or other key this build cannot
-/// sign with); `NoCommonHostKeyAlgorithm` covers the server's (it offered
-/// no `ssh-ed25519` host key). Both are `UnsupportedKeyType`, because both
-/// answers are the same one: `std.crypto` carries no RSA signer.
+/// covers the caller's own key (a DSA or ECDSA key); `NoCommonHostKeyAlgorithm`
+/// covers the server's (it offered no Ed25519 or RSA SHA-2 host key, for
+/// example a SHA-1 only server). Both are `UnsupportedKeyType`.
 fn mapClientError(err: zurl_ssh.Client.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.PrivateKeyAlgorithmUnsupported => error.UnsupportedKeyType,
         error.NoCommonHostKeyAlgorithm => error.UnsupportedKeyType,
+        error.PrivateKeyPemEncrypted => error.AuthFailed,
+        error.PrivateKeyInconsistent => error.AuthFailed,
+        error.TooManySigners => error.AuthFailed,
+        error.SignatureAlgorithmMismatch => error.AuthFailed,
+        error.ExtInfoTooLong, error.ExtInfoMalformed => error.ProtocolError,
         error.HostKeyUnknown,
         error.HostKeyChanged,
         error.HostKeyRejected,
         error.HostKeyAlgorithmUnknown,
+        error.HostKeyOtherTypeKnown,
         error.HostKeyCheckFailed,
         => error.HostKeyRejected,
         error.AuthenticationFailed, error.NoUsableAuthMethod => error.AuthFailed,
@@ -860,12 +865,12 @@ test "the server's stderr is captured and not mixed into the protocol stream" {
     try testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "remote: warning about something") != null);
 }
 
-test "a host key that is not ed25519 is UnsupportedKeyType, not a handshake failure" {
+test "an ECDSA host key is UnsupportedKeyType, not a handshake failure" {
     const gpa = testing.allocator;
     var server: zurl_ssh.test_server = undefined;
-    // No ed25519 in the offer, so negotiation itself finds no common
-    // host key algorithm: this build offers only ed25519.
-    try server.start(.{ .host_key_names = "ssh-rsa" });
+    // Neither ed25519 nor RSA in the offer, so negotiation itself finds
+    // no common host key algorithm.
+    try server.start(.{ .host_key_names = "ecdsa-sha2-nistp256" });
     defer server.stop();
 
     const Cb = struct {
@@ -883,6 +888,44 @@ test "a host key that is not ed25519 is UnsupportedKeyType, not a handshake fail
 
     const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{ .verifier = acceptAllVerifier });
     try testing.expectError(error.UnsupportedKeyType, result);
+}
+
+test "an RSA host key reaches the caller verifier as ssh-rsa" {
+    const gpa = testing.allocator;
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{ .host_key_names = "rsa-sha2-512", .rsa_host_key = true });
+    defer server.stop();
+
+    const Seen = struct {
+        var name: [16]u8 = undefined;
+        var len: usize = 0;
+
+        fn verify(ctx: ?*anyopaque, host: []const u8, key_type: []const u8, key: []const u8) bool {
+            _ = ctx;
+            _ = host;
+            _ = key;
+            @memcpy(name[0..key_type.len], key_type);
+            len = key_type.len;
+            return false;
+        }
+    };
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{ .verifier = Seen.verify });
+    try testing.expectError(error.HostKeyRejected, result);
+    try testing.expectEqualStrings("ssh-rsa", Seen.name[0..Seen.len]);
 }
 
 test "a host key the verifier rejects is HostKeyRejected" {
@@ -964,10 +1007,10 @@ test "a missing known_hosts file fails closed rather than trusting" {
     try testing.expectError(error.HostKeyRejected, result);
 }
 
-test "an RSA client key is UnsupportedKeyType with a message naming the limit" {
+test "an ECDSA client key is UnsupportedKeyType" {
     const gpa = testing.allocator;
     var key_file: TestKeyFile = undefined;
-    try key_file.init("id_rsa", zurl_ssh.privatekey.test_rsa_key);
+    try key_file.init("id_ecdsa", zurl_ssh.privatekey.test_ecdsa_key);
     defer key_file.deinit();
 
     var server: zurl_ssh.test_server = undefined;
@@ -992,9 +1035,6 @@ test "an RSA client key is UnsupportedKeyType with a message naming the limit" {
     var url_buf: [128]u8 = undefined;
     const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
 
-    // `open` carries no `diag` parameter (see `mapClientError`'s doc), so
-    // only the error code is checked here: this build has no way to hand
-    // back the "std.crypto has no RSA signer" text from this call.
     const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{ .verifier = acceptAllVerifier });
     try testing.expectError(error.UnsupportedKeyType, result);
 }
