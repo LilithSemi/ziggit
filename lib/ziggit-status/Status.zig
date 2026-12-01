@@ -338,8 +338,10 @@ fn collectTree(
 
         switch (e.mode) {
             .tree => {
-                defer gpa.free(full);
+                // On an error the `errdefer` above frees it. A `defer` here
+                // would free it as well.
                 try collectTree(gpa, odb, e.oid, full, paths, diag);
+                gpa.free(full);
             },
             // A gitlink names a commit in another repository and is not a
             // file here, so it is not one of this comparison's paths.
@@ -494,6 +496,30 @@ test "a worktree matching both its index and HEAD reports nothing" {
     var result = try status(gpa, io, fx.work, &fx.odb, index, .sha1, .{ .head_tree = tree_oid }, null);
     defer result.deinit(gpa);
     try testing.expect(result.isClean());
+}
+
+test "a subtree that cannot be read is an error, and its path is freed once" {
+    // HEAD's tree names a directory whose tree object is not in the store, as
+    // it is for a moment while another git packs the repository.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+
+    const missing = object_mod.loose.hash(.sha1, .tree, "no such tree was ever written");
+    var tree_entries = [_]Tree.Entry{.{ .mode = .tree, .name = "sub", .oid = missing }};
+    const tree: Tree = .{ .entries = &tree_entries };
+    var tree_buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&tree_buf);
+    try tree.write(&w);
+    const tree_oid = try fx.odb.write(.tree, w.buffered(), null);
+
+    const index: Index = .{ .gpa = gpa, .entries = &.{} };
+    if (status(gpa, io, fx.work, &fx.odb, index, .sha1, .{ .head_tree = tree_oid }, null)) |found| {
+        var result = found;
+        result.deinit(gpa);
+        return error.TestUnexpectedResult;
+    } else |_| {}
 }
 
 test "with no HEAD, every index entry is newly added" {
