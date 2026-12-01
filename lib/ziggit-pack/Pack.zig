@@ -77,10 +77,10 @@ pub const Pack = struct {
         IoFailed,
     } || Allocator.Error;
 
-    /// The deepest delta chain this file follows before giving up. Git's
-    /// own packs stay well under this; a chain that exceeds it is treated
-    /// as hostile, not as merely unusual.
-    pub const max_delta_depth: usize = 50;
+    /// The deepest delta chain this file follows before giving up. This is
+    /// the largest `pack.depth` that git's pack-objects accepts, so a chain
+    /// that exceeds it is treated as hostile.
+    pub const max_delta_depth: usize = 4095;
 
     const read_buffer_len = 8192;
 
@@ -691,7 +691,7 @@ fn resolveChain(
     var offset = start_offset;
     var base_kind: ObjectKind = undefined;
     var current: []u8 = while (true) {
-        if (chain.items.len >= Pack.max_delta_depth) {
+        if (chain.items.len > Pack.max_delta_depth) {
             reportPack(diag, gpa, "delta chain is deeper than max_delta_depth");
             return error.DeltaChainTooDeep;
         }
@@ -1258,6 +1258,37 @@ test "a delta chain deeper than max_delta_depth fails with DeltaChainTooDeep" {
         error.DeltaChainTooDeep,
         pack.readAt(gpa, last_offset, &out, null),
     );
+}
+
+test "a delta chain of exactly max_delta_depth resolves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const patch = [_]u8{ 5, 5, 0x91, 0, 5 };
+
+    var test_entries: std.ArrayList(TestEntry) = .empty;
+    defer test_entries.deinit(gpa);
+    try test_entries.append(gpa, .{ .object = .{ .kind = .blob, .payload = "abcde" } });
+    var link: usize = 0;
+    while (link < Pack.max_delta_depth) : (link += 1) {
+        try test_entries.append(gpa, .{ .ofs_delta = .{ .base_index = link, .patch = &patch } });
+    }
+
+    var built = try buildTestPack(gpa, .sha1, test_entries.items);
+    defer built.deinit(gpa);
+
+    var file: std.Io.File = undefined;
+    var pack = try openTestPack(gpa, tmp.dir, io, built.bytes, .sha1, &file);
+    defer file.close(io);
+    defer pack.deinit();
+
+    var out_buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    const last_offset = built.offsets[built.offsets.len - 1];
+    _ = try pack.readAt(gpa, last_offset, &out, null);
+    try std.testing.expectEqualStrings("abcde", out.buffered());
 }
 
 test "a ref delta naming its own id fails with DeltaCycle rather than looping" {
