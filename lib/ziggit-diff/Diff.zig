@@ -298,6 +298,12 @@ fn splitLines(gpa: Allocator, bytes: []const u8, max_lines: usize) Error![][]con
     return lines.toOwnedSlice(gpa);
 }
 
+/// Where round `d`'s row of the trace starts in `v`: at the diagonal `-d - 1`.
+/// `v` holds the diagonal `k` at `max + 1 + k`.
+fn traceStart(max: usize, d: usize) usize {
+    return max - d;
+}
+
 fn myers(gpa: Allocator, a: []const []const u8, b: []const []const u8, max_memory: usize) Error![]Op {
     const max = a.len + b.len;
     const width = max * 2 + 3;
@@ -311,13 +317,19 @@ fn myers(gpa: Allocator, a: []const []const u8, b: []const []const u8, max_memor
         trace.deinit(gpa);
     }
 
+    // Round `d` reads and writes the diagonals from `-d` to `d`, and the walk
+    // back reads one more on each side. So a round's row of the trace is those
+    // diagonals alone, and a diff costs what its edits cost: 8 * d * d bytes,
+    // whatever the files' lengths are.
+    var kept_cells: usize = 0;
     var found_d: usize = 0;
     outer: for (0..max + 1) |d| {
-        const rows = std.math.add(usize, d, 1) catch return error.DiffTooLarge;
-        const cells = std.math.mul(usize, rows, width) catch return error.DiffTooLarge;
-        const bytes = std.math.mul(usize, cells, @sizeOf(isize)) catch return error.DiffTooLarge;
+        const row_cells = std.math.add(usize, std.math.mul(usize, d, 2) catch return error.DiffTooLarge, 3) catch
+            return error.DiffTooLarge;
+        kept_cells = std.math.add(usize, kept_cells, row_cells) catch return error.DiffTooLarge;
+        const bytes = std.math.mul(usize, kept_cells, @sizeOf(isize)) catch return error.DiffTooLarge;
         if (bytes > max_memory) return error.DiffTooLarge;
-        const row = try gpa.dupe(isize, v);
+        const row = try gpa.dupe(isize, v[traceStart(max, d)..][0..row_cells]);
         errdefer gpa.free(row);
         try trace.append(gpa, row);
         var k: isize = -@as(isize, @intCast(d));
@@ -346,9 +358,10 @@ fn myers(gpa: Allocator, a: []const []const u8, b: []const []const u8, max_memor
         const row = trace.items[d];
         const k = x - y;
         const di: isize = @intCast(d);
-        const idx: usize = @intCast(offset + k);
+        // The row starts at the diagonal `-d - 1`.
+        const idx: usize = @intCast(k + di + 1);
         const prev_k: isize = if (k == -di or (k != di and row[idx - 1] < row[idx + 1])) k + 1 else k - 1;
-        const prev_x = row[@intCast(offset + prev_k)];
+        const prev_x = row[@intCast(prev_k + di + 1)];
         const prev_y = prev_x - prev_k;
         while (x > prev_x and y > prev_y) {
             x -= 1;
@@ -829,6 +842,50 @@ test "the diff memory budget is an explicit refusal" {
         "four\nfive\nsix\n",
         .{ .max_diff_memory_bytes = 1 },
     ));
+}
+
+test "the trace of a large file costs what its edits cost, and not what its lines do" {
+    // A lock file of thousands of lines with a few hundred changed. A trace
+    // that kept a whole row of the edit graph for every round would need
+    // 200 * (2 * 4000 + 3) * 8 bytes here, which is 12 MiB.
+    const gpa = testing.allocator;
+    var old: std.ArrayList(u8) = .empty;
+    defer old.deinit(gpa);
+    var new: std.ArrayList(u8) = .empty;
+    defer new.deinit(gpa);
+    for (0..2000) |line| {
+        try old.print(gpa, "\"resolved\": \"https://registry.example/pkg-{d}.tgz\",\n", .{line});
+        if (line % 20 == 0) {
+            try new.print(gpa, "\"resolved\": \"https://registry.example/pkg-{d}-1.tgz\",\n", .{line});
+        } else {
+            try new.print(gpa, "\"resolved\": \"https://registry.example/pkg-{d}.tgz\",\n", .{line});
+        }
+    }
+
+    var patch = try diffBlobs(gpa, "package-lock.json", "package-lock.json", old.items, new.items, .{
+        .max_diff_memory_bytes = 4 * 1024 * 1024,
+    });
+    defer patch.deinit(gpa);
+
+    var added: usize = 0;
+    var deleted: usize = 0;
+    for (patch.hunks) |hunk| {
+        for (hunk.lines) |line| switch (line.origin) {
+            .addition => added += 1,
+            .deletion => deleted += 1,
+            .context => {},
+        };
+    }
+    try testing.expectEqual(@as(usize, 100), added);
+    try testing.expectEqual(@as(usize, 100), deleted);
+
+    // The budget still refuses: two files with nothing in common, under a small one.
+    var other: std.ArrayList(u8) = .empty;
+    defer other.deinit(gpa);
+    for (0..1200) |line| try other.print(gpa, "nothing of the first file, line {d}\n", .{line});
+    try testing.expectError(error.DiffTooLarge, diffBlobs(gpa, "a", "a", old.items, other.items, .{
+        .max_diff_memory_bytes = 64 * 1024,
+    }));
 }
 
 test "tree diffs expose additions modifications and exact renames" {
