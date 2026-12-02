@@ -157,7 +157,7 @@ pub const Ssh = struct {
     state: *State,
 
     /// Decides whether `key`, of `key_type` (the wire algorithm name, e.g.
-    /// `"ssh-ed25519"` or `"ssh-rsa"`), belongs to `host`. True trusts it.
+    /// `"ssh-ed25519"` or `"ecdsa-sha2-nistp256"`), belongs to `host`. True trusts it.
     pub const HostKeyVerifier = *const fn (
         ctx: ?*anyopaque,
         host: []const u8,
@@ -176,6 +176,11 @@ pub const Ssh = struct {
         verifier_ctx: ?*anyopaque = null,
         /// Receives the reason when `open` is refused for a host key or key file fault.
         diag: ?*?Diagnostic = null,
+        /// The user for a url that names none. Null makes such a url `error.ProtocolError`.
+        default_user: ?[]const u8 = null,
+        /// The home directory that the default key files are searched in.
+        /// They are tried after the agent keys. A key path in the credential wins.
+        key_home: ?[]const u8 = null,
     };
 
     /// Dials `url` (`ssh://user@host[:port]/path`), checks the host key,
@@ -185,7 +190,7 @@ pub const Ssh = struct {
     /// a `null` callback, a `null` answer, or an answer of a shape this
     /// transport cannot use is `error.AuthRequired`.
     pub fn open(gpa: Allocator, io: std.Io, url: []const u8, options: Options, ssh: SshOptions) Error!Ssh {
-        const parsed = try parseUrl(url);
+        const parsed = try parseUrl(url, ssh.default_user);
 
         const cb = options.credentials orelse return error.AuthRequired;
         const cred = cb(options.credentials_ctx, url, parsed.host, .{
@@ -195,14 +200,14 @@ pub const Ssh = struct {
             .ssh_agent = true,
         }) orelse return error.AuthRequired;
 
-        var key_location: zurl_ssh.keyfile.Location = .{};
+        var key_location: zurl_ssh.keyfile.Location = .{ .home = ssh.key_home };
         var key_passphrase: ?[]const u8 = null;
         var key_required = false;
         var agent_socket: ?[]const u8 = null;
         switch (cred) {
             .none => {},
             .ssh_key => |k| {
-                key_location = .{ .path = k.path };
+                key_location = .{ .path = k.path, .home = ssh.key_home };
                 key_passphrase = k.passphrase;
                 key_required = true;
             },
@@ -251,17 +256,27 @@ pub const Ssh = struct {
         // them would silently fall back rather than fault.
         var agent_signers: []const zurl_ssh.signer.Signer = &.{};
         if (agent_socket) |socket_path| {
+            // With a default key directory, an agent that cannot be used
+            // gives no signers and the default key file is tried.
+            const fall_back = ssh.key_home != null;
             const agent = gpa.create(zurl_ssh.AgentClient) catch return error.OutOfMemory;
-            agent.connect(io, socket_path, .{}) catch {
+            if (agent.connect(io, socket_path, .{})) {
+                state.agent = agent;
+                if (agent.listIdentities()) |_| {
+                    agent_signers = agent.signers();
+                } else |err| {
+                    if (!fall_back) return switch (err) {
+                        error.NoUsableIdentity => error.NoUsableAgentKey,
+                        else => error.SshAgentUnavailable,
+                    };
+                    agent.close();
+                    gpa.destroy(agent);
+                    state.agent = null;
+                }
+            } else |_| {
                 gpa.destroy(agent);
-                return error.SshAgentUnavailable;
-            };
-            state.agent = agent;
-            _ = agent.listIdentities() catch |err| switch (err) {
-                error.NoUsableIdentity => return error.NoUsableAgentKey,
-                else => return error.SshAgentUnavailable,
-            };
-            agent_signers = agent.signers();
+                if (!fall_back) return error.SshAgentUnavailable;
+            }
         }
 
         state.client.open(gpa, io, .{
@@ -279,7 +294,7 @@ pub const Ssh = struct {
             .stderr = .{ .ctx = state, .write = showStderr },
         }) catch |err| {
             var msg_buf: [512]u8 = undefined;
-            if (openFailureMessage(&msg_buf, err, state.client.host_key_refusal, key_location.path)) |msg| {
+            if (openFailureMessage(&msg_buf, err, state.client.host_key_refusal, key_location.path, state.client.key_skipped)) |msg| {
                 recordMessage(gpa, ssh.diag, msg);
             }
             return mapClientError(err);
@@ -414,7 +429,7 @@ pub const Ssh = struct {
 
 /// Wraps the caller's `HostKeyVerifier` as a `zurl_ssh.hostkey.Verifier`,
 /// for when `SshOptions.known_hosts_path` is null. Reached for an
-/// `ssh-ed25519` or `ssh-rsa` key: `zurl_ssh` refuses every other type
+/// `ssh-ed25519`, `ssh-rsa` or `ecdsa-sha2-*` key: `zurl_ssh` refuses every other type
 /// during negotiation, before any `Verifier` is ever asked.
 fn callerVerifierDecide(
     ctx: ?*anyopaque,
@@ -474,10 +489,24 @@ pub fn isScpLike(url: []const u8) bool {
     return true;
 }
 
-fn parseUrl(url: []const u8) Error!ParsedUrl {
+const UserSplit = struct { user: []const u8, host: []const u8 };
+
+/// Splits `user@host`. A user that is written must not be empty. With no
+/// `@`, `default_user` is used, and it must not be empty either.
+fn splitUser(authority: []const u8, default_user: ?[]const u8) Error!UserSplit {
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        if (at == 0) return error.ProtocolError;
+        return .{ .user = authority[0..at], .host = authority[at + 1 ..] };
+    }
+    const user = default_user orelse return error.ProtocolError;
+    if (user.len == 0) return error.ProtocolError;
+    return .{ .user = user, .host = authority };
+}
+
+fn parseUrl(url: []const u8, default_user: ?[]const u8) Error!ParsedUrl {
     const prefix = "ssh://";
     if (!std.mem.startsWith(u8, url, prefix)) {
-        if (isScpLike(url)) return parseScpUrl(url);
+        if (isScpLike(url)) return parseScpUrl(url, default_user);
         return error.UnsupportedProtocol;
     }
     const rest = url[prefix.len..];
@@ -488,10 +517,10 @@ fn parseUrl(url: []const u8) Error!ParsedUrl {
     // The bare "/" a url with no path at all would leave.
     if (path.len <= 1) return error.ProtocolError;
 
-    const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse return error.ProtocolError;
-    const user = authority[0..at];
-    const hostport = authority[at + 1 ..];
-    if (user.len == 0 or hostport.len == 0) return error.ProtocolError;
+    const split = try splitUser(authority, default_user);
+    const user = split.user;
+    const hostport = split.host;
+    if (hostport.len == 0) return error.ProtocolError;
 
     var host = hostport;
     var port: u16 = zurl_ssh.Client.default_port;
@@ -513,28 +542,22 @@ fn parseUrl(url: []const u8) Error!ParsedUrl {
 /// into the second, which is why this is parsed here rather than
 /// normalised into a string somewhere earlier.
 ///
-/// **The user must be written.** Ssh itself falls back to the local
-/// account name, and this library reads no environment and no password
-/// database, so it has nothing to fall back to. A bare `host:path` is
-/// `error.ProtocolError` rather than a guess at `git`, which would be
-/// right for a forge and wrong everywhere else. Same rule as
-/// `Repository.OpenOptions.system_config_path`: the caller supplies what
-/// only the caller can know.
+/// A bare `host:path` takes `default_user`. With none it is
+/// `error.ProtocolError`, because this library reads no environment and
+/// cannot guess the account.
 ///
 /// There is no port in this spelling. Git has none either: a second colon
 /// would be ambiguous with the path.
-fn parseScpUrl(url: []const u8) Error!ParsedUrl {
+fn parseScpUrl(url: []const u8, default_user: ?[]const u8) Error!ParsedUrl {
     const colon = std.mem.indexOfScalar(u8, url, ':') orelse return error.ProtocolError;
     const authority = url[0..colon];
     const path = url[colon + 1 ..];
     if (path.len == 0) return error.ProtocolError;
 
-    const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse return error.ProtocolError;
-    const user = authority[0..at];
-    const host = authority[at + 1 ..];
-    if (user.len == 0 or host.len == 0) return error.ProtocolError;
+    const split = try splitUser(authority, default_user);
+    if (split.host.len == 0) return error.ProtocolError;
 
-    return .{ .user = user, .host = host, .port = zurl_ssh.Client.default_port, .path = path };
+    return .{ .user = split.user, .host = split.host, .port = zurl_ssh.Client.default_port, .path = path };
 }
 
 /// The service name, a space, then `path` quoted with
@@ -593,6 +616,7 @@ fn openFailureMessage(
     err: zurl_ssh.Client.Error,
     refusal: ?zurl_ssh.algorithms.Refusal,
     key_path: ?[]const u8,
+    key_skipped: ?zurl_ssh.keyfile.LoadError,
 ) ?[]const u8 {
     return switch (err) {
         error.NoCommonHostKeyAlgorithm => if (refusal) |r|
@@ -601,6 +625,14 @@ fn openFailureMessage(
                 "the server offers {s} and zurl refuses it, because {s}",
                 .{ r.algorithm, r.reason },
             ) catch "the server offers a host key algorithm that zurl refuses"
+        else
+            null,
+        error.AuthenticationFailed, error.NoUsableAuthMethod => if (key_skipped) |skipped|
+            std.fmt.bufPrint(
+                buf,
+                "the default key file was not used: {s}",
+                .{skippedReason(skipped)},
+            ) catch "a default key file was not used"
         else
             null,
         error.HostKeyUnknown => "the host key is not in known_hosts",
@@ -615,12 +647,42 @@ fn openFailureMessage(
     };
 }
 
+fn skippedReason(err: zurl_ssh.keyfile.LoadError) []const u8 {
+    return switch (err) {
+        error.PrivateKeyPassphraseRequired => "it needs a passphrase",
+        error.PrivateKeyPassphraseWrong => "its passphrase was wrong",
+        error.KeyFileUnreadable => "it could not be read",
+        error.KeyFileTooLong, error.PrivateKeyTooLong => "it is too long",
+        error.PrivateKeyPemEncrypted => "it is an encrypted PEM file, rewrite it with ssh-keygen -p",
+        error.PrivateKeyNotOpenSsh => "it is not in a key format zurl reads",
+        error.PrivateKeyAlgorithmUnsupported,
+        error.PrivateKeyRsaSizeUnsupported,
+        error.PrivateKeyCipherUnsupported,
+        error.PrivateKeyKdfUnsupported,
+        error.PrivateKeyKdfRoundsOutOfRange,
+        error.PrivateKeyCountUnsupported,
+        => "its key type or encryption is not supported",
+        error.OutOfMemory,
+        error.KeyPathTooLong,
+        error.KeyHomeUnknown,
+        error.KeyFileNotFound,
+        error.PrivateKeyBase64Invalid,
+        error.PrivateKeyMagicWrong,
+        error.PrivateKeyMalformed,
+        error.PrivateKeyKdfFailed,
+        error.PrivateKeyCorrupt,
+        error.PrivateKeyNotCanonical,
+        error.PrivateKeyInconsistent,
+        => "it is corrupt",
+    };
+}
+
 /// Maps a fault from `zurl_ssh.Client.open` onto this project's taxonomy.
 ///
 /// The error code carries no detail text. `openFailureMessage` supplies it
 /// where a fault needs it. `PrivateKeyAlgorithmUnsupported`
-/// covers the caller's own key (a DSA or ECDSA key); `NoCommonHostKeyAlgorithm`
-/// covers the server's (it offered no Ed25519 or RSA SHA-2 host key, for
+/// covers the caller's own key (a DSA or security key); `NoCommonHostKeyAlgorithm`
+/// covers the server's (it offered no Ed25519, ECDSA or RSA SHA-2 host key, for
 /// example a SHA-1 only server). Both are `UnsupportedKeyType`.
 fn mapClientError(err: zurl_ssh.Client.Error) Error {
     return switch (err) {
@@ -1096,12 +1158,12 @@ test "the server's stderr is captured and not mixed into the protocol stream" {
     try testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "remote: warning about something") != null);
 }
 
-test "an ECDSA host key is UnsupportedKeyType, not a handshake failure" {
+test "a DSA host key is UnsupportedKeyType, not a handshake failure" {
     const gpa = testing.allocator;
     var server: zurl_ssh.test_server = undefined;
-    // Neither ed25519 nor RSA in the offer, so negotiation itself finds
+    // No algorithm this build supports is in the offer, so negotiation finds
     // no common host key algorithm.
-    try server.start(.{ .host_key_names = "ecdsa-sha2-nistp256" });
+    try server.start(.{ .host_key_names = "ssh-dss" });
     defer server.stop();
 
     const Cb = struct {
@@ -1157,6 +1219,44 @@ test "an RSA host key reaches the caller verifier as ssh-rsa" {
     const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{ .verifier = Seen.verify });
     try testing.expectError(error.HostKeyRejected, result);
     try testing.expectEqualStrings("ssh-rsa", Seen.name[0..Seen.len]);
+}
+
+test "an ECDSA host key reaches the caller verifier as ecdsa-sha2-nistp256" {
+    const gpa = testing.allocator;
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{ .host_key_names = "ecdsa-sha2-nistp256", .ecdsa_host_key = .p256 });
+    defer server.stop();
+
+    const Seen = struct {
+        var name: [32]u8 = undefined;
+        var len: usize = 0;
+
+        fn verify(ctx: ?*anyopaque, host: []const u8, key_type: []const u8, key: []const u8) bool {
+            _ = ctx;
+            _ = host;
+            _ = key;
+            @memcpy(name[0..key_type.len], key_type);
+            len = key_type.len;
+            return false;
+        }
+    };
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{ .verifier = Seen.verify });
+    try testing.expectError(error.HostKeyRejected, result);
+    try testing.expectEqualStrings("ecdsa-sha2-nistp256", Seen.name[0..Seen.len]);
 }
 
 test "a host key the verifier rejects is HostKeyRejected" {
@@ -1238,10 +1338,10 @@ test "a missing known_hosts file fails closed rather than trusting" {
     try testing.expectError(error.HostKeyRejected, result);
 }
 
-test "an ECDSA client key is UnsupportedKeyType" {
+test "a DSA client key is UnsupportedKeyType" {
     const gpa = testing.allocator;
     var key_file: TestKeyFile = undefined;
-    try key_file.init("id_ecdsa", zurl_ssh.privatekey.test_ecdsa_key);
+    try key_file.init("id_dsa", zurl_ssh.privatekey.test_unsupported_key);
     defer key_file.deinit();
 
     var server: zurl_ssh.test_server = undefined;
@@ -1350,13 +1450,13 @@ test "an scp-like url keeps its path relative, rather than becoming absolute" {
     // home. Rewriting it into `ssh://host/work/repo.git` would quietly
     // make it absolute and fetch the wrong thing, which is why this is
     // parsed rather than normalised into a string.
-    const relative = try parseUrl("git@example.com:work/repo.git");
+    const relative = try parseUrl("git@example.com:work/repo.git", null);
     try testing.expectEqualStrings("git", relative.user);
     try testing.expectEqualStrings("example.com", relative.host);
     try testing.expectEqualStrings("work/repo.git", relative.path);
     try testing.expectEqual(zurl_ssh.Client.default_port, relative.port);
 
-    const absolute = try parseUrl("git@example.com:/srv/repo.git");
+    const absolute = try parseUrl("git@example.com:/srv/repo.git", null);
     try testing.expectEqualStrings("/srv/repo.git", absolute.path);
 }
 
@@ -1365,11 +1465,11 @@ test "an scp-like url with no user is refused rather than guessed at" {
     // environment and no password database, so it has nothing to fall
     // back to, and guessing `git` would be right for a forge and wrong
     // everywhere else.
-    try testing.expectError(error.ProtocolError, parseUrl("example.com:work/repo.git"));
-    try testing.expectError(error.ProtocolError, parseUrl("@example.com:work/repo.git"));
-    try testing.expectError(error.ProtocolError, parseUrl("git@:work/repo.git"));
+    try testing.expectError(error.ProtocolError, parseUrl("example.com:work/repo.git", null));
+    try testing.expectError(error.ProtocolError, parseUrl("@example.com:work/repo.git", null));
+    try testing.expectError(error.ProtocolError, parseUrl("git@:work/repo.git", null));
     // A host and a user but no path at all.
-    try testing.expectError(error.ProtocolError, parseUrl("git@example.com:"));
+    try testing.expectError(error.ProtocolError, parseUrl("git@example.com:", null));
 }
 
 test "mapClientError keeps permanent faults apart from network faults" {
@@ -1405,25 +1505,132 @@ test "mapClientError keeps permanent faults apart from network faults" {
     }
 }
 
+test "default_user fills a url that names no user" {
+    const scp = try parseUrl("example.com:work/repo.git", "alice");
+    try testing.expectEqualStrings("alice", scp.user);
+    try testing.expectEqualStrings("example.com", scp.host);
+    const ssh_url = try parseUrl("ssh://example.com:2222/repo.git", "alice");
+    try testing.expectEqualStrings("alice", ssh_url.user);
+    try testing.expectEqualStrings("example.com", ssh_url.host);
+    try testing.expectEqual(@as(u16, 2222), ssh_url.port);
+
+    try testing.expectError(error.ProtocolError, parseUrl("ssh://example.com/repo.git", null));
+    try testing.expectError(error.ProtocolError, parseUrl("example.com:repo.git", null));
+}
+
+test "a written user wins over default_user, and an empty one is refused" {
+    const written = try parseUrl("bob@example.com:repo.git", "alice");
+    try testing.expectEqualStrings("bob", written.user);
+    try testing.expectError(error.ProtocolError, parseUrl("@example.com:repo.git", "alice"));
+    try testing.expectError(error.ProtocolError, parseUrl("ssh://@example.com/repo.git", "alice"));
+    try testing.expectError(error.ProtocolError, parseUrl("example.com:repo.git", ""));
+}
+
+test "openFailureMessage says why a default key file was not used" {
+    var buf: [512]u8 = undefined;
+    const text = openFailureMessage(&buf, error.AuthenticationFailed, null, null, error.PrivateKeyPassphraseRequired).?;
+    try testing.expectEqualStrings("the default key file was not used: it needs a passphrase", text);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.NoUsableAuthMethod, null, null, error.KeyFileUnreadable).?, "could not be read") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.AuthenticationFailed, null, null, error.PrivateKeyPemEncrypted).?, "encrypted PEM") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.AuthenticationFailed, null, null, error.PrivateKeyMalformed).?, "corrupt") != null);
+    try testing.expect(openFailureMessage(&buf, error.AuthenticationFailed, null, null, null) == null);
+}
+
+test "key_home lets a default key file under .ssh be found, and a refusal says it was not used" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ssh");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ssh/id_dsa", .data = zurl_ssh.privatekey.test_unsupported_key });
+    var home_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_storage[0..try tmp.dir.realPath(testing.io, &home_storage)];
+
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{ .auth = .{ .methods = "publickey" } });
+    defer server.stop();
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{
+        .verifier = acceptAllVerifier,
+        .key_home = home,
+        .diag = &diag,
+    });
+    try testing.expectError(error.AuthFailed, result);
+    try testing.expect(diag != null);
+    try testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "the default key file was not used") != null);
+}
+
+test "an agent that cannot be reached falls back to the default key file when key_home is set" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ssh");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ssh/id_dsa", .data = zurl_ssh.privatekey.test_unsupported_key });
+    var home_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_storage[0..try tmp.dir.realPath(testing.io, &home_storage)];
+
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{ .auth = .{ .methods = "publickey" } });
+    defer server.stop();
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .ssh_agent = .{ .socket_path = "/nonexistent/ziggit-test-agent.sock" } };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get }, .{
+        .verifier = acceptAllVerifier,
+        .key_home = home,
+        .diag = &diag,
+    });
+    try testing.expectError(error.AuthFailed, result);
+    try testing.expect(diag != null);
+    try testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "the default key file was not used") != null);
+}
+
 test "openFailureMessage names the reason for each refusal" {
     var buf: [512]u8 = undefined;
 
     const refusal: zurl_ssh.algorithms.Refusal = .{ .algorithm = "ssh-rsa", .reason = "SHA-1 signatures are broken" };
-    const text = openFailureMessage(&buf, error.NoCommonHostKeyAlgorithm, refusal, null).?;
+    const text = openFailureMessage(&buf, error.NoCommonHostKeyAlgorithm, refusal, null, null).?;
     try testing.expectEqualStrings(
         "the server offers ssh-rsa and zurl refuses it, because SHA-1 signatures are broken",
         text,
     );
-    try testing.expect(openFailureMessage(&buf, error.NoCommonHostKeyAlgorithm, null, null) == null);
+    try testing.expect(openFailureMessage(&buf, error.NoCommonHostKeyAlgorithm, null, null, null) == null);
 
-    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyUnknown, null, null).?, "not in known_hosts") != null);
-    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyChanged, null, null).?, "does not match") != null);
-    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyOtherTypeKnown, null, null).?, "ssh-keyscan") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyUnknown, null, null, null).?, "not in known_hosts") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyChanged, null, null, null).?, "does not match") != null);
+    try testing.expect(std.mem.indexOf(u8, openFailureMessage(&buf, error.HostKeyOtherTypeKnown, null, null, null).?, "ssh-keyscan") != null);
     try testing.expectEqualStrings(
         "the key file is encrypted PEM, which ziggit cannot read. Rewrite it with: ssh-keygen -p -f /k/id_rsa",
-        openFailureMessage(&buf, error.PrivateKeyPemEncrypted, null, "/k/id_rsa").?,
+        openFailureMessage(&buf, error.PrivateKeyPemEncrypted, null, "/k/id_rsa", null).?,
     );
-    try testing.expect(openFailureMessage(&buf, error.ConnectionRefused, null, null) == null);
+    try testing.expect(openFailureMessage(&buf, error.ConnectionRefused, null, null, null) == null);
 }
 
 test "a server that offers only SHA-1 ssh-rsa is refused with the reason recorded" {

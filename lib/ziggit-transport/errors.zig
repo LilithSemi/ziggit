@@ -31,7 +31,7 @@ pub const Error = error{
     /// the socket path.
     SshAgentUnavailable,
     /// The agent answered and holds no key this build can use. It signs
-    /// with ed25519 and RSA, so an agent carrying only ECDSA keys lands here.
+    /// with ed25519, RSA and ECDSA, so an agent carrying only DSA or security keys lands here.
     /// Keys of other types are skipped rather than refused, so this means
     /// the agent had NONE that fit, not that it had a wrong one.
     NoUsableAgentKey,
