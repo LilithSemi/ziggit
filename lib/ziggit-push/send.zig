@@ -95,17 +95,17 @@ pub fn chooseCapabilities(gpa: Allocator, adv: Advertisement, f: Format) Allocat
 }
 
 pub const Request = struct {
-    /// How many objects the pack carried. Zero means no pack was written
-    /// at all, which is what a delete-only push sends.
+    /// How many objects the pack carried. Zero means the pack was empty,
+    /// and a delete-only push sends no pack at all.
     objects: usize,
 };
 
-/// Writes the whole request: the commands, the flush, and the pack when
-/// there is anything to send.
+/// Writes the whole request: the commands, the flush, and the pack unless
+/// every update is a delete.
 ///
-/// A delete-only push sends no pack. Git does the same, and a receiver
-/// reading a zero object pack where it expected none is a difference not
-/// worth risking.
+/// A push that updates any ref sends a pack, empty when the receiver holds
+/// every object. Git does the same, and receive-pack waits for it. A
+/// delete-only push sends no pack.
 pub fn writeRequest(
     gpa: Allocator,
     odb: *Odb,
@@ -142,10 +142,77 @@ pub fn writeRequest(
 
     try protocol_mod.writeCommands(gpa, w, commands.items, caps);
 
-    if (oids.len > 0) {
+    if (tips.items.len > 0) {
         var source: objects_mod.OdbSource = .{ .odb = odb, .diag = diag };
         _ = try pack_mod.writePack(gpa, f, source.source(), oids, w, diag);
     }
 
     return .{ .objects = oids.len };
+}
+
+const testing = std.testing;
+const Tree = @import("ziggit-object").Tree;
+
+fn testAdvertisement(gpa: Allocator, held: Oid) !Advertisement {
+    const refs = try gpa.alloc(protocol_mod.Ref, 1);
+    errdefer gpa.free(refs);
+    refs[0] = .{ .name = try gpa.dupe(u8, "refs/heads/main"), .oid = held };
+    errdefer gpa.free(refs[0].name);
+    return .{ .refs = refs, .capabilities = try gpa.dupe(u8, "report-status delete-refs"), .gpa = gpa };
+}
+
+fn expectEmptyPackLast(f: Format) !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try objects_mod.TestRepo.initFormat(gpa, io, f);
+    defer r.deinit(io);
+
+    const b = try r.blob("x\n");
+    var entries = [_]Tree.Entry{.{ .mode = .blob, .name = "f.txt", .oid = b }};
+    const t = try r.tree(gpa, &entries);
+    const c = try r.commit(gpa, t, &.{});
+
+    var adv = try testAdvertisement(gpa, c);
+    defer adv.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const updates = [_]Update{.{ .name = "refs/heads/new", .new = c, .expected_old = Oid.zero(f) }};
+    const sent = try writeRequest(gpa, &r.odb, f, adv, &updates, &out.writer, null);
+    try testing.expectEqual(@as(usize, 0), sent.objects);
+
+    const pack_len = 12 + f.byteLength();
+    const bytes = out.writer.buffered();
+    try testing.expect(bytes.len > pack_len);
+    const pack = bytes[bytes.len - pack_len ..];
+    try testing.expectEqualStrings("PACK", pack[0..4]);
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, pack[4..8], .big));
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, pack[8..12], .big));
+}
+
+test "a push that needs no objects still ends with an empty pack" {
+    try expectEmptyPackLast(.sha1);
+    try expectEmptyPackLast(.sha256);
+}
+
+test "a delete-only push sends no pack" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try objects_mod.TestRepo.init(gpa, io);
+    defer r.deinit(io);
+
+    const b = try r.blob("x\n");
+    var entries = [_]Tree.Entry{.{ .mode = .blob, .name = "f.txt", .oid = b }};
+    const t = try r.tree(gpa, &entries);
+    const c = try r.commit(gpa, t, &.{});
+
+    var adv = try testAdvertisement(gpa, c);
+    defer adv.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const updates = [_]Update{.{ .name = "refs/heads/main", .new = Oid.zero(.sha1), .expected_old = c }};
+    const sent = try writeRequest(gpa, &r.odb, .sha1, adv, &updates, &out.writer, null);
+    try testing.expectEqual(@as(usize, 0), sent.objects);
+    try testing.expect(std.mem.indexOf(u8, out.writer.buffered(), "PACK") == null);
 }

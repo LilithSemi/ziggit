@@ -189,31 +189,35 @@ pub const OdbSource = struct {
 const testing = std.testing;
 const Tree = object_mod.Tree;
 
-const TestRepo = struct {
+pub const TestRepo = struct {
     tmp: testing.TmpDir,
     objects: std.Io.Dir,
     odb: Odb,
 
-    fn init(gpa: Allocator, io: std.Io) !TestRepo {
+    pub fn init(gpa: Allocator, io: std.Io) !TestRepo {
+        return initFormat(gpa, io, .sha1);
+    }
+
+    pub fn initFormat(gpa: Allocator, io: std.Io, f: Format) !TestRepo {
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(io, "objects");
         const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
-        const odb = try Odb.init(gpa, io, objects, .sha1, .{});
+        const odb = try Odb.init(gpa, io, objects, f, .{});
         return .{ .tmp = tmp, .objects = objects, .odb = odb };
     }
 
-    fn deinit(r: *TestRepo, io: std.Io) void {
+    pub fn deinit(r: *TestRepo, io: std.Io) void {
         r.odb.deinit();
         r.objects.close(io);
         r.tmp.cleanup();
     }
 
-    fn blob(r: *TestRepo, content: []const u8) !Oid {
+    pub fn blob(r: *TestRepo, content: []const u8) !Oid {
         return r.odb.write(.blob, content, null);
     }
 
-    fn tree(r: *TestRepo, gpa: Allocator, entries: []Tree.Entry) !Oid {
+    pub fn tree(r: *TestRepo, gpa: Allocator, entries: []Tree.Entry) !Oid {
         Tree.sortEntries(entries);
         var aw = try std.Io.Writer.Allocating.initCapacity(gpa, 256);
         defer aw.deinit();
@@ -222,7 +226,7 @@ const TestRepo = struct {
         return r.odb.write(.tree, aw.writer.buffered(), null);
     }
 
-    fn commit(r: *TestRepo, gpa: Allocator, tree_oid: Oid, parents: []const Oid) !Oid {
+    pub fn commit(r: *TestRepo, gpa: Allocator, tree_oid: Oid, parents: []const Oid) !Oid {
         var aw = try std.Io.Writer.Allocating.initCapacity(gpa, 256);
         defer aw.deinit();
         var hex: [Oid.max_formatted_length]u8 = undefined;
