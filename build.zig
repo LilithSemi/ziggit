@@ -472,23 +472,22 @@ pub fn build(b: *std.Build) void {
     // The plumbing CLI: the one place in this project allowed to print,
     // since it is not a library module. Its whole purpose is comparing
     // ziggit's output against real git on real repositories by hand.
-    const exe = b.addExecutable(.{
-        .name = "ziggit",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "ziggit", .module = ziggit },
-                // `ls-remote`'s network path speaks protocol v2 directly
-                // (one command, never a whole fetch), which is not part
-                // of the front package's surface; see `main.zig`'s own
-                // comment on the same reach-past.
-                .{ .name = "ziggit-proto", .module = proto },
-                .{ .name = "ziggit-pktline", .module = pktline },
-            },
-        }),
+    const cli = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ziggit", .module = ziggit },
+            // `ls-remote`'s network path speaks protocol v2 directly
+            // (one command, never a whole fetch), which is not part
+            // of the front package's surface; see `main.zig`'s own
+            // comment on the same reach-past.
+            .{ .name = "ziggit-proto", .module = proto },
+            .{ .name = "ziggit-pktline", .module = pktline },
+        },
     });
+    addModuleTests(b, test_step, cli);
+    const exe = b.addExecutable(.{ .name = "ziggit", .root_module = cli });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

@@ -46,7 +46,13 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    run(gpa, io, args[1..], stdout, stderr) catch |err| {
+    const env: Env = .{
+        .home = init.environ_map.get("HOME"),
+        .user = init.environ_map.get("USER"),
+        .auth_sock = init.environ_map.get("SSH_AUTH_SOCK"),
+    };
+
+    run(gpa, io, env, args[1..], stdout, stderr) catch |err| {
         // We are already exiting non-zero. A flush failure here would
         // not change that outcome, and there is no lower path left to
         // report it on, so we drop it on purpose.
@@ -72,7 +78,7 @@ fn isKnownCommand(cmd: []const u8) bool {
     return false;
 }
 
-fn run(gpa: Allocator, io: std.Io, args: []const [:0]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+fn run(gpa: Allocator, io: std.Io, env: Env, args: []const [:0]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len == 0) {
         try stderr.writeAll("usage: ziggit <cat-file|diff|ls-tree|ls-remote|push|rev-parse|show-ref> ...\n");
         return error.UsageError;
@@ -88,7 +94,7 @@ fn run(gpa: Allocator, io: std.Io, args: []const [:0]const u8, stdout: *std.Io.W
     // business with whatever repository the CLI happens to be run from,
     // unlike every other subcommand here.
     if (std.mem.eql(u8, cmd, "ls-remote")) {
-        return lsRemote(gpa, io, args[1..], stdout, stderr);
+        return lsRemote(gpa, io, env, args[1..], stdout, stderr);
     }
 
     // `init` CREATES the repository, so it must run before discovery
@@ -142,7 +148,7 @@ fn run(gpa: Allocator, io: std.Io, args: []const [:0]const u8, stdout: *std.Io.W
     } else if (std.mem.eql(u8, cmd, "show-ref")) {
         try showRef(gpa, &repo, rest, stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "push")) {
-        try pushCmd(gpa, io, &repo, rest, stdout, stderr);
+        try pushCmd(gpa, io, env, &repo, rest, stdout, stderr);
     } else {
         // isKnownCommand already accepted cmd above, so every name it
         // allows is handled here.
@@ -434,6 +440,82 @@ fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+/// The environment variables this CLI reads. The libraries read none.
+const Env = struct {
+    home: ?[]const u8 = null,
+    user: ?[]const u8 = null,
+    auth_sock: ?[]const u8 = null,
+};
+
+/// The host key policy of OpenSSH when it cannot prompt. The host key must
+/// be in `$HOME/.ssh/known_hosts`. Keys come from the agent and from the
+/// default key files in `$HOME/.ssh`.
+const SshPolicy = struct {
+    env: Env,
+    known_hosts_path: []u8,
+
+    fn init(gpa: Allocator, env: Env, diag: *?Diagnostic) !SshPolicy {
+        const home = env.home orelse {
+            const detail = try gpa.dupe(u8, "HOME is not set, so there is no known_hosts file to check the host key against");
+            diag.* = .{ .kind = .io, .path = null, .detail = detail };
+            return error.HomeNotSet;
+        };
+        return .{
+            .env = env,
+            .known_hosts_path = try std.fs.path.join(gpa, &.{ home, ".ssh", "known_hosts" }),
+        };
+    }
+
+    fn deinit(p: *SshPolicy, gpa: Allocator) void {
+        gpa.free(p.known_hosts_path);
+        p.* = undefined;
+    }
+
+    fn options(p: *const SshPolicy, diag: *?Diagnostic) ziggit.Ssh.SshOptions {
+        return .{
+            .known_hosts_path = p.known_hosts_path,
+            .verifier = refuseEveryKey,
+            .diag = diag,
+            .default_user = p.env.user,
+            .key_home = p.env.home,
+        };
+    }
+
+    fn credentials(ctx: ?*anyopaque, url: []const u8, host: []const u8, allowed: ziggit.AllowedTypes) ?ziggit.Credential {
+        _ = url;
+        _ = host;
+        _ = allowed;
+        const p: *const SshPolicy = @ptrCast(@alignCast(ctx.?));
+        const sock = p.env.auth_sock orelse return .none;
+        if (sock.len == 0) return .none;
+        return .{ .ssh_agent = .{ .socket_path = sock } };
+    }
+};
+
+/// `known_hosts_path` decides host key trust, so this is never reached.
+fn refuseEveryKey(ctx: ?*anyopaque, host: []const u8, key_type: []const u8, key: []const u8) bool {
+    _ = ctx;
+    _ = host;
+    _ = key_type;
+    _ = key;
+    return false;
+}
+
+fn openSsh(
+    gpa: Allocator,
+    io: std.Io,
+    policy: *const SshPolicy,
+    url: []const u8,
+    service: @FieldType(ziggit.TransportOptions, "service"),
+    diag: *?Diagnostic,
+) !ziggit.Ssh {
+    return ziggit.Ssh.open(gpa, io, url, .{
+        .service = service,
+        .credentials = SshPolicy.credentials,
+        .credentials_ctx = @constCast(policy),
+    }, policy.options(diag));
+}
+
 /// One ref this CLI read back, whether from a local repository or over
 /// the wire: a name and the object id it currently names. Owned; `name`
 /// is freed by `deinit`.
@@ -455,7 +537,7 @@ fn lessThanRemoteRef(_: void, a: RemoteRef, b: RemoteRef) bool {
 /// name, the way `git ls-remote` does. `url` is a whole repository
 /// location, not a work tree to search upward from, so this never touches
 /// whatever repository the CLI happens to be run inside.
-fn lsRemote(gpa: Allocator, io: std.Io, args: []const [:0]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+fn lsRemote(gpa: Allocator, io: std.Io, env: Env, args: []const [:0]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len != 1) {
         try stderr.writeAll("usage: ziggit ls-remote <url>\n");
         return error.UsageError;
@@ -463,7 +545,7 @@ fn lsRemote(gpa: Allocator, io: std.Io, args: []const [:0]const u8, stdout: *std
     const url = args[0];
 
     var diag: ?Diagnostic = null;
-    const refs = remoteRefs(gpa, io, url, &diag) catch |err| {
+    const refs = remoteRefs(gpa, io, env, url, &diag) catch |err| {
         try reportDiag(gpa, stderr, "ls-remote", err, &diag, url);
         return err;
     };
@@ -493,7 +575,7 @@ fn lsRemote(gpa: Allocator, io: std.Io, args: []const [:0]const u8, stdout: *std
 /// the CLI opened an ssh remote as a directory and reported a missing
 /// repository. A second copy of a rule is how a fix reaches one caller and
 /// not the other.
-fn remoteRefs(gpa: Allocator, io: std.Io, url: []const u8, diag: *?Diagnostic) ![]RemoteRef {
+fn remoteRefs(gpa: Allocator, io: std.Io, env: Env, url: []const u8, diag: *?Diagnostic) ![]RemoteRef {
     return switch (ziggit.classifyUrl(url)) {
         .local => |path| localRefs(gpa, io, path, diag),
         .http, .https => blk: {
@@ -501,13 +583,13 @@ fn remoteRefs(gpa: Allocator, io: std.Io, url: []const u8, diag: *?Diagnostic) !
             defer http.deinit();
             break :blk transportRefs(gpa, http.transport(), diag);
         },
-        // `Ssh.open` requires a host key verifier and this CLI has no
-        // policy of its own for trusting one, the same reason
-        // `ziggit-fetch`'s own dispatch refuses `ssh://` with no
-        // `FetchOptions.ssh` supplied: inventing a default here would
-        // mean silently trusting, or silently refusing, every host key
-        // alike.
-        .ssh => error.SshVerifierRequired,
+        .ssh => blk: {
+            var policy = try SshPolicy.init(gpa, env, diag);
+            defer policy.deinit(gpa);
+            var ssh = try openSsh(gpa, io, &policy, url, .upload_pack, diag);
+            defer ssh.deinit();
+            break :blk transportRefs(gpa, ssh.transport(), diag);
+        },
         .git_daemon => blk: {
             var daemon = try ziggit.Git.open(gpa, io, url, .upload_pack);
             defer daemon.deinit();
@@ -1100,6 +1182,7 @@ fn exitCodeFor(err: anyerror) u8 {
 fn pushCmd(
     gpa: Allocator,
     io: std.Io,
+    env: Env,
     repo: *Repository,
     args: []const [:0]const u8,
     stdout: *std.Io.Writer,
@@ -1159,7 +1242,7 @@ fn pushCmd(
     }};
 
     var diag: ?Diagnostic = null;
-    var report = pushOverUrl(gpa, io, repo, url, &updates, &diag) catch |err| {
+    var report = pushOverUrl(gpa, io, env, repo, url, &updates, &diag) catch |err| {
         if (err == error.LeaseNotHeld) {
             try stderr.print(
                 "ziggit: the remote does not hold the expected value for {s}, so nothing was sent\n",
@@ -1188,13 +1271,11 @@ fn pushCmd(
     if (!report.ok()) return error.PushRejected;
 }
 
-/// Opens the transport `url` names and pushes over it. `ssh://` is
-/// refused for the same reason `ls-remote` refuses it: this CLI has no
-/// host key policy of its own, and inventing one here would mean
-/// silently trusting or silently refusing every host key alike.
+/// Opens the transport `url` names and pushes over it.
 fn pushOverUrl(
     gpa: Allocator,
     io: std.Io,
+    env: Env,
     repo: *Repository,
     url: []const u8,
     updates: []const ziggit.PushUpdate,
@@ -1211,11 +1292,78 @@ fn pushOverUrl(
             defer daemon.deinit();
             break :blk ziggit.push(gpa, &repo.odb, repo.odb.format, daemon.transport(), updates, diag);
         },
-        .ssh => error.SshVerifierRequired,
+        .ssh => blk: {
+            var policy = try SshPolicy.init(gpa, env, diag);
+            defer policy.deinit(gpa);
+            var ssh = try openSsh(gpa, io, &policy, url, .receive_pack, diag);
+            defer ssh.deinit();
+            break :blk ziggit.push(gpa, &repo.odb, repo.odb.format, ssh.transport(), updates, diag);
+        },
         // A push to a path on this filesystem would need receive-pack's
         // work done locally rather than a protocol, which is a different
         // piece of work from this one.
         .local => error.UnsupportedProtocol,
         .unknown => error.UnsupportedProtocol,
     };
+}
+
+test "the ssh policy reads known_hosts, the user and the agent from the environment" {
+    const gpa = std.testing.allocator;
+    var diag: ?Diagnostic = null;
+    var policy = try SshPolicy.init(gpa, .{ .home = "/h", .user = "u", .auth_sock = "/run/agent" }, &diag);
+    defer policy.deinit(gpa);
+
+    const o = policy.options(&diag);
+    try std.testing.expectEqualStrings("/h/.ssh/known_hosts", o.known_hosts_path.?);
+    try std.testing.expectEqualStrings("u", o.default_user.?);
+    try std.testing.expectEqualStrings("/h", o.key_home.?);
+    try std.testing.expect(!o.verifier(null, "host", "ssh-ed25519", "key"));
+
+    const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
+    try std.testing.expectEqualStrings("/run/agent", cred.ssh_agent.socket_path);
+}
+
+test "the ssh policy offers no agent without SSH_AUTH_SOCK and no user without USER" {
+    const gpa = std.testing.allocator;
+    var diag: ?Diagnostic = null;
+    var policy = try SshPolicy.init(gpa, .{ .home = "/h" }, &diag);
+    defer policy.deinit(gpa);
+
+    try std.testing.expect(policy.options(&diag).default_user == null);
+    const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
+    try std.testing.expect(cred == .none);
+}
+
+test "ls-remote over ssh with no HOME says why" {
+    const gpa = std.testing.allocator;
+    var diag: ?Diagnostic = null;
+    try std.testing.expectError(
+        error.HomeNotSet,
+        remoteRefs(gpa, std.testing.io, .{}, "ssh://git@example.invalid/r.git", &diag),
+    );
+    defer diag.?.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "HOME is not set") != null);
+}
+
+test "push over ssh with no HOME says why" {
+    const gpa = std.testing.allocator;
+    var diag: ?Diagnostic = null;
+    // The home check fails first, so this repository is never read.
+    var repo: Repository = undefined;
+    try std.testing.expectError(
+        error.HomeNotSet,
+        pushOverUrl(gpa, std.testing.io, .{}, &repo, "git@example.invalid:r.git", &.{}, &diag),
+    );
+    defer diag.?.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "HOME is not set") != null);
+}
+
+test "the ssh policy treats an empty SSH_AUTH_SOCK as unset" {
+    const gpa = std.testing.allocator;
+    var diag: ?Diagnostic = null;
+    var policy = try SshPolicy.init(gpa, .{ .home = "/h", .auth_sock = "" }, &diag);
+    defer policy.deinit(gpa);
+
+    const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
+    try std.testing.expect(cred == .none);
 }

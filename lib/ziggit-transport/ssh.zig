@@ -233,11 +233,17 @@ pub const Ssh = struct {
         errdefer gpa.free(state.host);
 
         if (ssh.known_hosts_path) |path| {
-            var path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const opened = zurl_ssh.knownhosts.read(gpa, io, .{ .path = path }, &path_storage) catch
-                return error.HostKeyRejected;
-            state.known_hosts_text = opened.text;
-            state.checker = .{ .policy = .{ .known_hosts = opened.text } };
+            // A file that does not exist holds no hosts, so every host is unknown.
+            // A file that exists and cannot be read is refused.
+            const text = readKnownHosts(gpa, io, path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.KnownHostsUnreadable => {
+                    recordMessage(gpa, ssh.diag, "known_hosts could not be read");
+                    return error.HostKeyRejected;
+                },
+            };
+            state.known_hosts_text = text;
+            state.checker = .{ .policy = .{ .known_hosts = text } };
         }
         errdefer if (state.known_hosts_text) |text| gpa.free(text);
 
@@ -1313,29 +1319,68 @@ test "a repository path containing a single quote is quoted, not injected" {
     );
 }
 
-test "a missing known_hosts file fails closed rather than trusting" {
+const NoneCredential = struct {
+    fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+        _ = ctx;
+        _ = url_;
+        _ = host;
+        _ = allowed;
+        return .{ .none = {} };
+    }
+};
+
+test "a missing known_hosts file gives no error before the connection" {
     const gpa = testing.allocator;
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
 
-    const Cb = struct {
-        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
-            _ = ctx;
-            _ = url_;
-            _ = host;
-            _ = allowed;
-            return .{ .none = {} };
-        }
-    };
-
-    // No server: a missing file is refused before any socket opens, and
-    // a verifier that would accept everything is never asked.
+    // Nothing listens on port 1, so the connection is the first fault.
     const result = Ssh.open(
         gpa,
         testing.io,
         "ssh://alice@127.0.0.1:1/tmp/test-repo.git",
-        .{ .credentials = Cb.get },
-        .{ .verifier = acceptAllVerifier, .known_hosts_path = "/nonexistent/ziggit-test-known-hosts" },
+        .{ .credentials = NoneCredential.get },
+        .{ .verifier = acceptAllVerifier, .known_hosts_path = "/nonexistent/ziggit-test-known-hosts", .diag = &diag },
+    );
+    try testing.expectError(error.NetworkFailed, result);
+    try testing.expect(diag == null);
+}
+
+test "a host key is unknown when the known_hosts file does not exist" {
+    const gpa = testing.allocator;
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{});
+    defer server.stop();
+
+    var url_buf: [128]u8 = undefined;
+    const url = testUrl(&url_buf, server.port(), "/tmp/test-repo.git");
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    const result = Ssh.open(gpa, testing.io, url, .{ .credentials = NoneCredential.get }, .{
+        .verifier = acceptAllVerifier,
+        .known_hosts_path = "/nonexistent/ziggit-test-known-hosts",
+        .diag = &diag,
+    });
+    try testing.expectError(error.HostKeyRejected, result);
+    try testing.expectEqualStrings("the host key is not in known_hosts", diag.?.detail.?);
+}
+
+test "a known_hosts path that cannot be read is refused with a message" {
+    const gpa = testing.allocator;
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+
+    // A directory exists and cannot be read as a file.
+    const result = Ssh.open(
+        gpa,
+        testing.io,
+        "ssh://alice@127.0.0.1:1/tmp/test-repo.git",
+        .{ .credentials = NoneCredential.get },
+        .{ .verifier = acceptAllVerifier, .known_hosts_path = "/", .diag = &diag },
     );
     try testing.expectError(error.HostKeyRejected, result);
+    try testing.expectEqualStrings("known_hosts could not be read", diag.?.detail.?);
 }
 
 test "a DSA client key is UnsupportedKeyType" {
@@ -1693,4 +1738,21 @@ test "a host key missing from known_hosts is recorded as unknown" {
     try testing.expectError(error.HostKeyRejected, result);
     try testing.expect(diag != null);
     try testing.expectEqualStrings("the host key is not in known_hosts", diag.?.detail.?);
+}
+
+const KnownHostsError = error{ OutOfMemory, KnownHostsUnreadable };
+
+/// The text of the `known_hosts` file at `path`. A missing file gives an
+/// empty text that the caller owns.
+fn readKnownHosts(gpa: Allocator, io: std.Io, path: []const u8) KnownHostsError![]u8 {
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return gpa.alloc(u8, 0),
+        else => return error.KnownHostsUnreadable,
+    };
+    var path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const opened = zurl_ssh.knownhosts.read(gpa, io, .{ .path = path }, &path_storage) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.KnownHostsUnreadable,
+    };
+    return opened.text;
 }
