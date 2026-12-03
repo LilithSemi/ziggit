@@ -69,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
 /// Subcommands this CLI dispatches. Checked before repository discovery so
 /// a typo is reported as an unknown subcommand, not masked by a repository
 /// error that has nothing to do with what the user typed.
-const known_commands = [_][]const u8{ "cat-file", "check-ignore", "checkout", "diff", "merge-tree", "init", "ls-tree", "ls-remote", "push", "rev-parse", "show-ref", "status", "worktree" };
+const known_commands = [_][]const u8{ "apply", "cat-file", "check-ignore", "checkout", "diff", "merge-tree", "init", "ls-tree", "ls-remote", "push", "rev-parse", "show-ref", "status", "worktree" };
 
 fn isKnownCommand(cmd: []const u8) bool {
     for (known_commands) |k| {
@@ -80,7 +80,7 @@ fn isKnownCommand(cmd: []const u8) bool {
 
 fn run(gpa: Allocator, io: std.Io, env: Env, args: []const [:0]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len == 0) {
-        try stderr.writeAll("usage: ziggit <cat-file|diff|ls-tree|ls-remote|push|rev-parse|show-ref> ...\n");
+        try stderr.writeAll("usage: ziggit <apply|cat-file|diff|ls-tree|ls-remote|push|rev-parse|show-ref> ...\n");
         return error.UsageError;
     }
 
@@ -127,7 +127,9 @@ fn run(gpa: Allocator, io: std.Io, env: Env, args: []const [:0]const u8, stdout:
     defer repo.deinit();
 
     const rest = args[1..];
-    if (std.mem.eql(u8, cmd, "cat-file")) {
+    if (std.mem.eql(u8, cmd, "apply")) {
+        try applyCmd(gpa, io, &repo, rest, stderr);
+    } else if (std.mem.eql(u8, cmd, "cat-file")) {
         try catFile(gpa, &repo, rest, stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "checkout")) {
         try checkoutCmd(gpa, io, &repo, rest, stdout, stderr);
@@ -154,6 +156,71 @@ fn run(gpa: Allocator, io: std.Io, env: Env, args: []const [:0]const u8, stdout:
         // allows is handled here.
         unreachable;
     }
+}
+
+/// `ziggit apply [--check] --cached <patch-file>` applies a patch to the
+/// index, as `git apply --cached` does. A refused patch leaves the index
+/// file as it was. Exit 1 says the patch was refused.
+fn applyCmd(
+    gpa: Allocator,
+    io: std.Io,
+    repo: *Repository,
+    args: []const [:0]const u8,
+    stderr: *std.Io.Writer,
+) !void {
+    const usage = "usage: ziggit apply [--check] --cached <patch-file>\n";
+    var check_only = false;
+    var cached = false;
+    var patch_path: ?[]const u8 = null;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--check")) {
+            check_only = true;
+        } else if (std.mem.eql(u8, arg, "--cached")) {
+            cached = true;
+        } else if (patch_path == null and !std.mem.startsWith(u8, arg, "--")) {
+            patch_path = arg;
+        } else {
+            try stderr.writeAll(usage);
+            return error.UsageError;
+        }
+    }
+    const path = patch_path orelse {
+        try stderr.writeAll(usage);
+        return error.UsageError;
+    };
+    if (!cached) {
+        try stderr.writeAll(usage);
+        return error.UsageError;
+    }
+
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_small_object)) catch |err| {
+        try stderr.print("ziggit: apply: cannot read '{s}': {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+    defer gpa.free(text);
+
+    var diag: ?Diagnostic = null;
+    var patch = ziggit.parsePatch(gpa, text, repo.format, &diag) catch |err| {
+        try reportDiag(gpa, stderr, "apply", err, &diag, path);
+        return err;
+    };
+    defer patch.deinit(gpa);
+
+    var index = ziggit.WorktreeIndex.open(gpa, io, repo.layout.git_dir, repo.format) catch |err| switch (err) {
+        error.IndexNotFound => ziggit.WorktreeIndex{ .gpa = gpa, .entries = &.{} },
+        else => return err,
+    };
+    defer index.deinit();
+
+    ziggit.applyToIndex(&repo.odb, &index, patch, .{ .check_only = check_only }, &diag) catch |err| {
+        try reportDiag(gpa, stderr, "apply", err, &diag, path);
+        return err;
+    };
+    if (check_only) return;
+    ziggit.writeWorktreeIndex(index, io, repo.layout.git_dir, repo.format) catch |err| {
+        try reportDiag(gpa, stderr, "apply", err, &diag, "index");
+        return err;
+    };
 }
 
 /// `ziggit diff <old> <new>` compares two tree-ish revisions through the
@@ -1168,7 +1235,14 @@ fn conflictLabel(kind: ziggit.MergeConflictKind) []const u8 {
 /// conflict, anything else means it did not run.
 fn exitCodeFor(err: anyerror) u8 {
     return switch (err) {
-        error.MergeConflict => 1,
+        error.MergeConflict,
+        error.CorruptPatch,
+        error.BinaryPatch,
+        error.PatchDoesNotApply,
+        error.PathExists,
+        error.PathMissing,
+        error.UnmergedEntry,
+        => 1,
         else => 128,
     };
 }
@@ -1366,4 +1440,59 @@ test "the ssh policy treats an empty SSH_AUTH_SOCK as unset" {
 
     const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
     try std.testing.expect(cred == .none);
+}
+
+test "apply --cached changes the index entry and --check leaves the index file alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try Repository.init(gpa, io, tmp.dir, .{});
+
+    var diag: ?Diagnostic = null;
+    var layout = try ziggit.discover(gpa, io, tmp.dir, .{}, &diag);
+    var repo = Repository.open(gpa, io, layout, .{}, &diag) catch |err| {
+        layout.deinit(io);
+        return err;
+    };
+    defer repo.deinit();
+
+    const old_body = "one\ntwo\nthree\n";
+    const old_oid = try repo.odb.write(.blob, old_body, null);
+    var entries = try gpa.alloc(ziggit.IndexEntry, 1);
+    entries[0] = .{
+        .path = try gpa.dupe(u8, "f"),
+        .oid = old_oid,
+        .mode = .blob,
+        .stage = .merged,
+        .size = old_body.len,
+        .stat = .{ .ctime_seconds = 7, .ctime_nanoseconds = 8, .mtime_seconds = 9, .mtime_nanoseconds = 10, .dev = 1, .ino = 2, .uid = 3, .gid = 4 },
+    };
+    var staged = ziggit.WorktreeIndex{ .gpa = gpa, .entries = entries };
+    try ziggit.writeWorktreeIndex(staged, io, repo.layout.git_dir, repo.format);
+    staged.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "p.diff", .data = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n" });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const patch_path = try std.fmt.allocPrintSentinel(gpa, "{s}/p.diff", .{path_buf[0..dir_len]}, 0);
+    defer gpa.free(patch_path);
+
+    var errbuf: [256]u8 = undefined;
+    var stderr = std.Io.Writer.fixed(&errbuf);
+    const before = try repo.layout.git_dir.readFileAlloc(io, "index", gpa, .limited(1 << 20));
+    defer gpa.free(before);
+
+    const check_args = [_][:0]const u8{ "--check", "--cached", patch_path };
+    try applyCmd(gpa, io, &repo, &check_args, &stderr);
+    const after_check = try repo.layout.git_dir.readFileAlloc(io, "index", gpa, .limited(1 << 20));
+    defer gpa.free(after_check);
+    try std.testing.expectEqualSlices(u8, before, after_check);
+
+    const args = [_][:0]const u8{ "--cached", patch_path };
+    try applyCmd(gpa, io, &repo, &args, &stderr);
+    var index = try ziggit.WorktreeIndex.open(gpa, io, repo.layout.git_dir, repo.format);
+    defer index.deinit();
+    const want = try repo.odb.write(.blob, "one\n2\nthree\n", null);
+    try std.testing.expect(index.find("f").?.oid.eql(want));
 }
