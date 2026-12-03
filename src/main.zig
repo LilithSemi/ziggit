@@ -514,71 +514,21 @@ const Env = struct {
     auth_sock: ?[]const u8 = null,
 };
 
-/// The host key policy of OpenSSH when it cannot prompt. The host key must
-/// be in `$HOME/.ssh/known_hosts`. Keys come from the agent and from the
-/// default key files in `$HOME/.ssh`.
-const SshPolicy = struct {
-    env: Env,
-    known_hosts_path: []u8,
-
-    fn init(gpa: Allocator, env: Env, diag: *?Diagnostic) !SshPolicy {
-        const home = env.home orelse {
-            const detail = try gpa.dupe(u8, "HOME is not set, so there is no known_hosts file to check the host key against");
-            diag.* = .{ .kind = .io, .path = null, .detail = detail };
-            return error.HomeNotSet;
-        };
-        return .{
-            .env = env,
-            .known_hosts_path = try std.fs.path.join(gpa, &.{ home, ".ssh", "known_hosts" }),
-        };
-    }
-
-    fn deinit(p: *SshPolicy, gpa: Allocator) void {
-        gpa.free(p.known_hosts_path);
-        p.* = undefined;
-    }
-
-    fn options(p: *const SshPolicy, diag: *?Diagnostic) ziggit.Ssh.SshOptions {
-        return .{
-            .known_hosts_path = p.known_hosts_path,
-            .verifier = refuseEveryKey,
-            .diag = diag,
-            .default_user = p.env.user,
-            .key_home = p.env.home,
-        };
-    }
-
-    fn credentials(ctx: ?*anyopaque, url: []const u8, host: []const u8, allowed: ziggit.AllowedTypes) ?ziggit.Credential {
-        _ = url;
-        _ = host;
-        _ = allowed;
-        const p: *const SshPolicy = @ptrCast(@alignCast(ctx.?));
-        const sock = p.env.auth_sock orelse return .none;
-        if (sock.len == 0) return .none;
-        return .{ .ssh_agent = .{ .socket_path = sock } };
-    }
-};
-
-/// `known_hosts_path` decides host key trust, so this is never reached.
-fn refuseEveryKey(ctx: ?*anyopaque, host: []const u8, key_type: []const u8, key: []const u8) bool {
-    _ = ctx;
-    _ = host;
-    _ = key_type;
-    _ = key;
-    return false;
+fn sshPolicy(gpa: Allocator, env: Env, diag: *?Diagnostic) !ziggit.SshPolicy {
+    return ziggit.SshPolicy.init(gpa, .{ .home = env.home, .user = env.user, .agent_socket = env.auth_sock }, diag);
 }
 
 fn openSsh(
     gpa: Allocator,
     io: std.Io,
-    policy: *const SshPolicy,
+    policy: *const ziggit.SshPolicy,
     url: []const u8,
     service: @FieldType(ziggit.TransportOptions, "service"),
     diag: *?Diagnostic,
 ) !ziggit.Ssh {
     return ziggit.Ssh.open(gpa, io, url, .{
         .service = service,
-        .credentials = SshPolicy.credentials,
+        .credentials = ziggit.SshPolicy.credentials,
         .credentials_ctx = @constCast(policy),
     }, policy.options(diag));
 }
@@ -651,7 +601,7 @@ fn remoteRefs(gpa: Allocator, io: std.Io, env: Env, url: []const u8, diag: *?Dia
             break :blk transportRefs(gpa, http.transport(), diag);
         },
         .ssh => blk: {
-            var policy = try SshPolicy.init(gpa, env, diag);
+            var policy = try sshPolicy(gpa, env, diag);
             defer policy.deinit(gpa);
             var ssh = try openSsh(gpa, io, &policy, url, .upload_pack, diag);
             defer ssh.deinit();
@@ -1367,7 +1317,7 @@ fn pushOverUrl(
             break :blk ziggit.push(gpa, &repo.odb, repo.odb.format, daemon.transport(), updates, diag);
         },
         .ssh => blk: {
-            var policy = try SshPolicy.init(gpa, env, diag);
+            var policy = try sshPolicy(gpa, env, diag);
             defer policy.deinit(gpa);
             var ssh = try openSsh(gpa, io, &policy, url, .receive_pack, diag);
             defer ssh.deinit();
@@ -1378,31 +1328,17 @@ fn pushOverUrl(
     };
 }
 
-test "the ssh policy reads known_hosts, the user and the agent from the environment" {
+test "the cli environment reaches the ssh policy" {
     const gpa = std.testing.allocator;
     var diag: ?Diagnostic = null;
-    var policy = try SshPolicy.init(gpa, .{ .home = "/h", .user = "u", .auth_sock = "/run/agent" }, &diag);
+    var policy = try sshPolicy(gpa, .{ .home = "/h", .user = "u", .auth_sock = "/run/agent" }, &diag);
     defer policy.deinit(gpa);
 
     const o = policy.options(&diag);
     try std.testing.expectEqualStrings("/h/.ssh/known_hosts", o.known_hosts_path.?);
     try std.testing.expectEqualStrings("u", o.default_user.?);
-    try std.testing.expectEqualStrings("/h", o.key_home.?);
-    try std.testing.expect(!o.verifier(null, "host", "ssh-ed25519", "key"));
-
-    const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
+    const cred = ziggit.SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
     try std.testing.expectEqualStrings("/run/agent", cred.ssh_agent.socket_path);
-}
-
-test "the ssh policy offers no agent without SSH_AUTH_SOCK and no user without USER" {
-    const gpa = std.testing.allocator;
-    var diag: ?Diagnostic = null;
-    var policy = try SshPolicy.init(gpa, .{ .home = "/h" }, &diag);
-    defer policy.deinit(gpa);
-
-    try std.testing.expect(policy.options(&diag).default_user == null);
-    const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
-    try std.testing.expect(cred == .none);
 }
 
 test "ls-remote over ssh with no HOME says why" {
@@ -1477,16 +1413,6 @@ test "push to a bare path and to a file url updates the target ref" {
     const got_b = try ziggit.resolve(gpa, &dst, "refs/heads/b", &diag);
     try std.testing.expect(got_a.eql(commit));
     try std.testing.expect(got_b.eql(commit));
-}
-
-test "the ssh policy treats an empty SSH_AUTH_SOCK as unset" {
-    const gpa = std.testing.allocator;
-    var diag: ?Diagnostic = null;
-    var policy = try SshPolicy.init(gpa, .{ .home = "/h", .auth_sock = "" }, &diag);
-    defer policy.deinit(gpa);
-
-    const cred = SshPolicy.credentials(&policy, "ssh://h/r", "h", .{ .bearer = false, .basic = false, .ssh_key = true, .ssh_agent = true }).?;
-    try std.testing.expect(cred == .none);
 }
 
 test "apply --cached changes the index entry and --check leaves the index file alone" {

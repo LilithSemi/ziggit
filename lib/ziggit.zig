@@ -47,6 +47,7 @@ pub const IndexStage = @import("ziggit-index").Stage;
 pub const Transport = @import("ziggit-transport").Transport;
 pub const Http = @import("ziggit-transport").Http;
 pub const Ssh = @import("ziggit-transport").Ssh;
+pub const SshPolicy = @import("ziggit-transport").SshPolicy;
 // The git daemon protocol, `git://`. Anonymous and unencrypted: it takes
 // no credential and checks no host key, so `Options.credentials` is never
 // consulted for it.

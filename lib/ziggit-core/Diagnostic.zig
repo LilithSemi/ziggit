@@ -41,6 +41,8 @@ pub const Diagnostic = struct {
         /// A patch that parses but cannot be applied to the index or tree it
         /// was given. `detail` holds the text git prints for the same fault.
         patch_rejected,
+        /// An argument or a combination of arguments the call cannot honour.
+        invalid_argument,
         io,
     };
 

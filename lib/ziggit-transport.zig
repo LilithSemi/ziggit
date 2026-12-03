@@ -31,6 +31,9 @@ pub const Http = http_mod.Http;
 const ssh_mod = @import("ziggit-transport/ssh.zig");
 pub const Ssh = ssh_mod.Ssh;
 
+const ssh_policy_mod = @import("ziggit-transport/ssh_policy.zig");
+pub const SshPolicy = ssh_policy_mod.SshPolicy;
+
 const git_mod = @import("ziggit-transport/git.zig");
 pub const Git = git_mod.Git;
 /// True for git's scp-like remote spelling, `user@host:path`. Exported so
@@ -44,5 +47,6 @@ test {
     _ = credentials_mod;
     _ = http_mod;
     _ = ssh_mod;
+    _ = ssh_policy_mod;
     _ = git_mod;
 }
