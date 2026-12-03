@@ -178,6 +178,10 @@ pub const mergeBases = @import("ziggit-revwalk").mergeBases;
 // Reading a unified diff into the `Diff` that `diffTrees` returns.
 pub const parsePatch = @import("ziggit-apply").parsePatch;
 pub const ParsePatchError = @import("ziggit-apply").ParsePatchError;
+pub const ApplyOptions = @import("ziggit-apply").ApplyOptions;
+pub const ApplyError = @import("ziggit-apply").ApplyError;
+pub const applyToIndex = @import("ziggit-apply").applyToIndex;
+pub const applyToTree = @import("ziggit-apply").applyToTree;
 
 pub const Submodule = @import("ziggit-submodule").Submodule;
 pub const parseGitmodules = @import("ziggit-submodule").parseGitmodules;

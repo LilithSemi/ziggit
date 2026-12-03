@@ -38,6 +38,9 @@ pub const Diagnostic = struct {
         /// A patch that carries binary file data, which this library does
         /// not apply.
         binary_patch,
+        /// A patch that parses but cannot be applied to the index or tree it
+        /// was given. `detail` holds the text git prints for the same fault.
+        patch_rejected,
         io,
     };
 
