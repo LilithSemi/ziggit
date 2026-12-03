@@ -175,6 +175,10 @@ pub const MergeConflictKind = @import("ziggit-merge").ConflictKind;
 pub const mergeBase = @import("ziggit-revwalk").mergeBase;
 pub const mergeBases = @import("ziggit-revwalk").mergeBases;
 
+// Reading a unified diff into the `Diff` that `diffTrees` returns.
+pub const parsePatch = @import("ziggit-apply").parsePatch;
+pub const ParsePatchError = @import("ziggit-apply").ParsePatchError;
+
 pub const Submodule = @import("ziggit-submodule").Submodule;
 pub const parseGitmodules = @import("ziggit-submodule").parseGitmodules;
 pub const updateAll = @import("ziggit-submodule").updateAll;
@@ -197,6 +201,7 @@ test {
     _ = @import("ziggit-submodule");
     _ = @import("ziggit-diff");
     _ = @import("ziggit-merge");
+    _ = @import("ziggit-apply");
     _ = @import("ziggit-push");
     _ = @import("ziggit-attr");
 }

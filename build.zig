@@ -350,6 +350,23 @@ pub fn build(b: *std.Build) void {
     });
     addModuleTests(b, test_step, merge);
 
+    // Applying a unified diff: the patch parser, and the apply onto a tree
+    // or an index.
+    const apply = b.addModule("ziggit-apply", .{
+        .root_source_file = b.path("lib/ziggit-apply.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ziggit-oid", .module = oid },
+            .{ .name = "ziggit-core", .module = core },
+            .{ .name = "ziggit-object", .module = object },
+            .{ .name = "ziggit-odb", .module = odb },
+            .{ .name = "ziggit-index", .module = index },
+            .{ .name = "ziggit-diff", .module = diff },
+        },
+    });
+    addModuleTests(b, test_step, apply);
+
     // Fetch: the remote strategy. Refspec matching, protocol v2
     // negotiation, receiving a packfile, and updating refs, tied into
     // one operation. This is the only module in this project that
@@ -465,6 +482,7 @@ pub fn build(b: *std.Build) void {
     ziggit.addImport("ziggit-diff", diff);
     ziggit.addImport("ziggit-worktree", worktree);
     ziggit.addImport("ziggit-merge", merge);
+    ziggit.addImport("ziggit-apply", apply);
     ziggit.addImport("ziggit-push", push);
     ziggit.addImport("ziggit-attr", attr);
     addModuleTests(b, test_step, ziggit);

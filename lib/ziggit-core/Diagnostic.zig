@@ -33,6 +33,11 @@ pub const Diagnostic = struct {
         /// be undone. The line stays on disk, describing a change that
         /// never took effect.
         stuck_reflog_revert,
+        /// Patch text that does not parse as a unified diff.
+        corrupt_patch,
+        /// A patch that carries binary file data, which this library does
+        /// not apply.
+        binary_patch,
         io,
     };
 
