@@ -303,8 +303,8 @@ pub const Store = struct {
     /// Sets HEAD to a symbolic reference pointing at `target_refname`.
     /// HEAD may be currently absent, symbolic, or an oid; all are replaced.
     /// `target_refname` must be a valid ref name. Goes through the lock,
-    /// atomic rename, and refname validation. Reflog is not written for
-    /// symbolic HEAD updates, matching git behavior when HEAD is unborn.
+    /// atomic rename, and refname validation. A reflog line goes to
+    /// `logs/HEAD` when `reflog_message` is given.
     pub fn setHead(
         s: *Store,
         target_refname: []const u8,
@@ -397,6 +397,53 @@ pub const Store = struct {
         return s.writeThroughLockImpl(name, new, mode, reflog_message, diag);
     }
 
+    /// Whether this store's `HEAD` is a symref to `name`.
+    fn headNames(s: *Store, name: []const u8, diag: ?*?Diagnostic) Error!bool {
+        const head = loose_mod.read(s.gpa, s.dirFor("HEAD"), s.io, "HEAD", s.format) catch |err| {
+            if (err == error.CorruptRefFile) try s.reportCorruptRef(diag, "HEAD");
+            return err;
+        };
+        const target = head orelse return false;
+        switch (target) {
+            .oid => return false,
+            .symbolic => |sym| {
+                defer s.gpa.free(sym);
+                return std.mem.eql(u8, sym, name);
+            },
+        }
+    }
+
+    /// Appends one reflog line to `logs/<log_name>`. Returns the length the
+    /// log had before the line.
+    fn appendLine(
+        s: *Store,
+        log_name: []const u8,
+        old: Oid,
+        new: Oid,
+        identity: core_mod.Identity,
+        msg: []const u8,
+        diag: ?*?Diagnostic,
+    ) Error!u64 {
+        return reflog_mod.append(s.gpa, s.dirFor(log_name), s.io, log_name, old, new, identity, msg) catch |err| switch (err) {
+            error.RevertFailed => {
+                s.reportStuckReflogRevert(log_name, diag);
+                return error.IoFailed;
+            },
+            error.InvalidReflogMessage => return error.InvalidReflogMessage,
+            error.IoFailed => return error.IoFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    /// Cuts `logs/<log_name>` back to `offset`. A failed cut is reported
+    /// as a stuck line, and only out of memory is returned.
+    fn revertLine(s: *Store, log_name: []const u8, offset: u64, diag: ?*?Diagnostic) Error!void {
+        reflog_mod.revert(s.gpa, s.dirFor(log_name), s.io, log_name, offset) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.IoFailed => s.reportStuckReflogRevert(log_name, diag),
+        };
+    }
+
     /// The common implementation for both `writeThroughLock` and
     /// `writeThroughLockNoValidate`.
     fn writeThroughLockImpl(
@@ -479,30 +526,35 @@ pub const Store = struct {
             const committer = s.committer.?;
             const seconds: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(s.io, .real).nanoseconds, std.time.ns_per_s));
             const identity = committer.at(seconds);
-            const reflog_offset = reflog_mod.append(s.gpa, s.dirFor(name), s.io, name, old_oid, new_oid, identity, msg) catch |err| switch (err) {
-                // `RevertFailed` means `append` already tried and failed to
-                // put the file back the way it was: the same fault as a
-                // failed `revert` below, just caught one step earlier.
-                error.RevertFailed => {
-                    s.reportStuckReflogRevert(name, diag);
-                    return error.IoFailed;
+            // git writes no branch line when the branch keeps its id, but
+            // it still writes the HEAD line.
+            const unchanged = switch (new) {
+                .oid => |n| switch (existing) {
+                    .oid => |o| o.eql(n),
+                    .absent, .symbolic => false,
                 },
-                error.InvalidReflogMessage => return error.InvalidReflogMessage,
-                error.IoFailed => return error.IoFailed,
-                error.OutOfMemory => return error.OutOfMemory,
+                .symbolic => false,
             };
-            loose_mod.commitLock(s.dirFor(name), s.io, lock_path, name, content) catch |err| {
-                reflog_mod.revert(s.gpa, s.dirFor(name), s.io, name, reflog_offset) catch |revert_err| switch (revert_err) {
-                    // Out of memory happened before `revert` even tried to
-                    // touch the file; it is a fault of its own, not a
-                    // report-and-continue case, so it takes precedence over
-                    // the commit failure `err` that triggered this cleanup.
-                    error.OutOfMemory => return error.OutOfMemory,
-                    // The truncate itself failed: the reflog line for this
-                    // failed update is stuck on disk describing a change
-                    // that never took effect.
-                    error.IoFailed => s.reportStuckReflogRevert(name, diag),
+            const head_too = switch (mode) {
+                .cas, .force_replace_symbolic => try s.headNames(name, diag),
+                .set_head_detached, .set_head_symbolic => false,
+            };
+            var branch_offset: ?u64 = null;
+            if (!unchanged) {
+                branch_offset = try s.appendLine(name, old_oid, new_oid, identity, msg, diag);
+            }
+            var head_offset: ?u64 = null;
+            if (head_too) {
+                head_offset = s.appendLine("HEAD", old_oid, new_oid, identity, msg, diag) catch |err| {
+                    if (branch_offset) |off| try s.revertLine(name, off, diag);
+                    return err;
                 };
+            }
+            loose_mod.commitLock(s.dirFor(name), s.io, lock_path, name, content) catch |err| {
+                // Out of memory happens before `revert` touches a file, so
+                // it takes precedence over the commit failure `err`.
+                if (head_offset) |off| try s.revertLine("HEAD", off, diag);
+                if (branch_offset) |off| try s.revertLine(name, off, diag);
                 return err;
             };
         } else {
@@ -1648,4 +1700,109 @@ test "a write to a linked worktree's HEAD lands in the worktree, not the common 
     try std.testing.expectEqualStrings(main_oid ++ "\n", untouched);
     try std.testing.expectError(error.FileNotFound, per_worktree.statFile(io, "HEAD.lock", .{}));
     try std.testing.expectError(error.FileNotFound, common.statFile(io, "HEAD.lock", .{}));
+}
+
+fn readLog(dir: std.Io.Dir, path: []const u8) ![]u8 {
+    return dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(65536)) catch |err| switch (err) {
+        error.FileNotFound => return std.testing.allocator.dupe(u8, ""),
+        else => return err,
+    };
+}
+
+fn lastLine(log: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, log, "\n");
+    const start = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |i| i + 1 else 0;
+    return trimmed[start..];
+}
+
+const oid_a = "333333333333333333333333333333333333333c";
+const oid_b = "444444444444444444444444444444444444444d";
+
+test "update of the branch HEAD names writes the same line to logs/HEAD" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = Store.init(std.testing.allocator, std.testing.io, tmp.dir, .sha1, test_committer);
+    defer store.deinit();
+
+    try store.setHead("refs/heads/main", null, null);
+    try store.update("refs/heads/main", try Oid.parse(.sha1, oid_a), null, "branch: created", null);
+    try store.update("refs/heads/main", try Oid.parse(.sha1, oid_b), try Oid.parse(.sha1, oid_a), "commit: next", null);
+
+    const branch_log = try readLog(tmp.dir, "logs/refs/heads/main");
+    defer std.testing.allocator.free(branch_log);
+    const head_log = try readLog(tmp.dir, "logs/HEAD");
+    defer std.testing.allocator.free(head_log);
+    try std.testing.expectEqualStrings(lastLine(branch_log), lastLine(head_log));
+    try std.testing.expect(std.mem.endsWith(u8, lastLine(head_log), "\tcommit: next"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, head_log, "\n"));
+}
+
+test "update leaves logs/HEAD alone for another branch, a detached HEAD and no message" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = Store.init(std.testing.allocator, std.testing.io, tmp.dir, .sha1, test_committer);
+    defer store.deinit();
+    const a = try Oid.parse(.sha1, oid_a);
+
+    try store.setHead("refs/heads/main", null, null);
+    try store.update("refs/heads/other", a, null, "branch: created", null);
+    try store.update("refs/heads/main", a, null, null, null);
+    var head_log = try readLog(tmp.dir, "logs/HEAD");
+    try std.testing.expectEqual(@as(usize, 0), head_log.len);
+    std.testing.allocator.free(head_log);
+
+    try store.setHeadDetached(a, null, null);
+    try store.update("refs/heads/main", try Oid.parse(.sha1, oid_b), a, "commit: next", null);
+    head_log = try readLog(tmp.dir, "logs/HEAD");
+    defer std.testing.allocator.free(head_log);
+    try std.testing.expectEqual(@as(usize, 0), head_log.len);
+}
+
+test "update with an unchanged id writes the head line and no branch line" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = Store.init(std.testing.allocator, std.testing.io, tmp.dir, .sha1, test_committer);
+    defer store.deinit();
+    const a = try Oid.parse(.sha1, oid_a);
+
+    try store.setHead("refs/heads/main", null, null);
+    try store.update("refs/heads/main", a, null, "branch: created", null);
+    try store.update("refs/heads/main", a, a, "same", null);
+
+    const branch_log = try readLog(tmp.dir, "logs/refs/heads/main");
+    defer std.testing.allocator.free(branch_log);
+    const head_log = try readLog(tmp.dir, "logs/HEAD");
+    defer std.testing.allocator.free(head_log);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, branch_log, "\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, head_log, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, lastLine(head_log), "\tsame"));
+}
+
+test "a worktree store writes its own logs/HEAD" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "common/worktrees/wt");
+    var common = try tmp.dir.openDir(io, "common", .{ .iterate = true });
+    defer common.close(io);
+    var per_worktree = try tmp.dir.openDir(io, "common/worktrees/wt", .{ .iterate = true });
+    defer per_worktree.close(io);
+
+    var wt = Store.initWorktree(std.testing.allocator, io, common, per_worktree, .sha1, test_committer);
+    defer wt.deinit();
+    try wt.setHead("refs/heads/feature", null, null);
+    try wt.update("refs/heads/feature", try Oid.parse(.sha1, oid_a), null, "commit: x", null);
+    // The main checkout's HEAD names `main`, so a move of `feature` skips it.
+    try common.writeFile(io, .{ .sub_path = "HEAD", .data = "ref: refs/heads/main\n" });
+    var main_store = Store.init(std.testing.allocator, io, common, .sha1, test_committer);
+    defer main_store.deinit();
+    try main_store.update("refs/heads/feature", try Oid.parse(.sha1, oid_b), try Oid.parse(.sha1, oid_a), "commit: y", null);
+
+    const wt_log = try readLog(per_worktree, "logs/HEAD");
+    defer std.testing.allocator.free(wt_log);
+    const main_log = try readLog(common, "logs/HEAD");
+    defer std.testing.allocator.free(main_log);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wt_log, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, lastLine(wt_log), "\tcommit: x"));
+    try std.testing.expectEqual(@as(usize, 0), main_log.len);
 }
