@@ -1023,10 +1023,11 @@ fn worktreeCmd(
     return error.UsageError;
 }
 
-/// `ziggit checkout <treeish> [--sync-from <treeish>]`, the one shape this
-/// library needs for a fast-forward: write the target tree over the working
-/// tree, and with `--sync-from` also drop what the old tree named and the
-/// new one does not.
+/// `ziggit checkout [-f] <treeish> [--sync-from <treeish>]`, the one shape
+/// this library needs for a fast-forward: write the target tree over the
+/// working tree. With `--sync-from` it also drops what the old tree named
+/// and the new one does not, and updates the index to match. A path with a
+/// local change stops the command unless `-f` is given. HEAD does not move.
 fn checkoutCmd(
     gpa: Allocator,
     io: std.Io,
@@ -1035,15 +1036,34 @@ fn checkoutCmd(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
-    const usage = "usage: ziggit checkout <treeish> [--sync-from <treeish>]\n";
-    if (args.len != 1 and args.len != 3) {
+    _ = stdout;
+    const usage = "usage: ziggit checkout [-f|--force] <treeish> [--sync-from <treeish>]\n";
+    var force = false;
+    var target_arg: ?[]const u8 = null;
+    var sync_arg: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--force")) {
+            force = true;
+        } else if (std.mem.eql(u8, arg, "--sync-from")) {
+            i += 1;
+            if (i >= args.len or sync_arg != null) {
+                try stderr.writeAll(usage);
+                return error.UsageError;
+            }
+            sync_arg = args[i];
+        } else if (target_arg == null and !std.mem.startsWith(u8, arg, "-")) {
+            target_arg = arg;
+        } else {
+            try stderr.writeAll(usage);
+            return error.UsageError;
+        }
+    }
+    const target_name = target_arg orelse {
         try stderr.writeAll(usage);
         return error.UsageError;
-    }
-    if (args.len == 3 and !std.mem.eql(u8, args[1], "--sync-from")) {
-        try stderr.writeAll(usage);
-        return error.UsageError;
-    }
+    };
 
     const worktree = repo.layout.work_tree orelse {
         try stderr.writeAll("ziggit: checkout needs a working tree\n");
@@ -1051,27 +1071,27 @@ fn checkoutCmd(
     };
 
     var diag: ?Diagnostic = null;
-    const target = resolveTreeish(gpa, repo, args[0], &diag) catch |err| {
-        try reportDiag(gpa, stderr, "checkout", err, &diag, args[0]);
+    const target = resolveTreeish(gpa, repo, target_name, &diag) catch |err| {
+        try reportDiag(gpa, stderr, "checkout", err, &diag, target_name);
         return err;
     };
 
     var sync_from: ?Oid = null;
-    if (args.len == 3) {
-        sync_from = resolveTreeish(gpa, repo, args[2], &diag) catch |err| {
-            try reportDiag(gpa, stderr, "checkout", err, &diag, args[2]);
+    if (sync_arg) |name| {
+        sync_from = resolveTreeish(gpa, repo, name, &diag) catch |err| {
+            try reportDiag(gpa, stderr, "checkout", err, &diag, name);
             return err;
         };
     }
 
     ziggit.checkoutTree(gpa, io, &repo.odb, worktree, target, .{
-        .force = true,
+        .force = force,
         .sync_from = sync_from,
+        .write_index_to = if (sync_from != null) repo.layout.git_dir else null,
     }, &diag) catch |err| {
-        try reportDiag(gpa, stderr, "checkout", err, &diag, args[0]);
+        try reportDiag(gpa, stderr, "checkout", err, &diag, target_name);
         return err;
     };
-    try stdout.print("HEAD is now at {f}\n", .{target});
 }
 
 /// `ziggit merge-tree <ours> <theirs> [--merge-base <rev>]`, in git's own
@@ -1468,4 +1488,132 @@ test "apply --cached changes the index entry and --check leaves the index file a
     defer index.deinit();
     const want = try repo.odb.write(.blob, "one\n2\nthree\n", null);
     try std.testing.expect(index.find("f").?.oid.eql(want));
+}
+
+const SyncFixture = struct {
+    tmp: std.testing.TmpDir,
+    repo: Repository,
+    old_hex: [:0]u8,
+    new_hex: [:0]u8,
+    v2: Oid,
+
+    fn init(gpa: Allocator, io: std.Io) !SyncFixture {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        try Repository.init(gpa, io, tmp.dir, .{});
+        var diag: ?Diagnostic = null;
+        var layout = try ziggit.discover(gpa, io, tmp.dir, .{}, &diag);
+        var repo = Repository.open(gpa, io, layout, .{}, &diag) catch |err| {
+            layout.deinit(io);
+            return err;
+        };
+        errdefer repo.deinit();
+
+        const v1 = try repo.odb.write(.blob, "v1\n", null);
+        const v2 = try repo.odb.write(.blob, "v2\n", null);
+        const same = try repo.odb.write(.blob, "same\n", null);
+        const old_tree = try testTree(&repo, &.{ .{ "f", v1 }, .{ "g", same } });
+        const new_tree = try testTree(&repo, &.{ .{ "f", v2 }, .{ "g", same } });
+        try ziggit.checkoutTree(gpa, io, &repo.odb, tmp.dir, old_tree, .{ .write_index_to = repo.layout.git_dir }, &diag);
+
+        var buf: [Oid.max_formatted_length]u8 = undefined;
+        const old_hex = try std.fmt.allocPrintSentinel(gpa, "{s}", .{old_tree.toHex(&buf)}, 0);
+        errdefer gpa.free(old_hex);
+        const new_hex = try std.fmt.allocPrintSentinel(gpa, "{s}", .{new_tree.toHex(&buf)}, 0);
+        return .{ .tmp = tmp, .repo = repo, .old_hex = old_hex, .new_hex = new_hex, .v2 = v2 };
+    }
+
+    fn deinit(fx: *SyncFixture, gpa: Allocator) void {
+        gpa.free(fx.old_hex);
+        gpa.free(fx.new_hex);
+        fx.repo.deinit();
+        fx.tmp.cleanup();
+    }
+
+    fn run(fx: *SyncFixture, gpa: Allocator, io: std.Io, flags: []const [:0]const u8, stderr: *std.Io.Writer) !void {
+        var out_buf: [64]u8 = undefined;
+        var stdout = std.Io.Writer.fixed(&out_buf);
+        var list: [4][:0]const u8 = undefined;
+        var n: usize = 0;
+        for (flags) |flag| {
+            list[n] = flag;
+            n += 1;
+        }
+        list[n] = fx.new_hex;
+        list[n + 1] = "--sync-from";
+        list[n + 2] = fx.old_hex;
+        try checkoutCmd(gpa, io, &fx.repo, list[0 .. n + 3], &stdout, stderr);
+        try std.testing.expectEqual(@as(usize, 0), stdout.end);
+    }
+};
+
+fn testTree(repo: *Repository, files: []const struct { []const u8, Oid }) !Oid {
+    var raw: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&raw);
+    for (files) |file| {
+        try w.print("100644 {s}\x00", .{file[0]});
+        try w.writeAll(file[1].slice());
+    }
+    return repo.odb.write(.tree, w.buffered(), null);
+}
+
+test "checkout --sync-from refuses a local change without -f and leaves the files and the index alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx = try SyncFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "mine\n" });
+
+    const before = try fx.repo.layout.git_dir.readFileAlloc(io, "index", gpa, .limited(1 << 20));
+    defer gpa.free(before);
+    var errbuf: [512]u8 = undefined;
+    var stderr = std.Io.Writer.fixed(&errbuf);
+    try std.testing.expectError(error.LocalChanges, fx.run(gpa, io, &.{}, &stderr));
+    try std.testing.expect(std.mem.indexOf(u8, stderr.buffered(), "f") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr.buffered(), "LocalChanges") != null);
+
+    const file = try fx.tmp.dir.readFileAlloc(io, "f", gpa, .limited(64));
+    defer gpa.free(file);
+    try std.testing.expectEqualStrings("mine\n", file);
+    const after = try fx.repo.layout.git_dir.readFileAlloc(io, "index", gpa, .limited(1 << 20));
+    defer gpa.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+}
+
+test "checkout --sync-from -f overwrites a local change and writes the index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx = try SyncFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "mine\n" });
+
+    var errbuf: [512]u8 = undefined;
+    var stderr = std.Io.Writer.fixed(&errbuf);
+    try fx.run(gpa, io, &.{"-f"}, &stderr);
+
+    const file = try fx.tmp.dir.readFileAlloc(io, "f", gpa, .limited(64));
+    defer gpa.free(file);
+    try std.testing.expectEqualStrings("v2\n", file);
+    var index = try ziggit.WorktreeIndex.open(gpa, io, fx.repo.layout.git_dir, fx.repo.format);
+    defer index.deinit();
+    try std.testing.expect(index.find("f").?.oid.eql(fx.v2));
+}
+
+test "checkout --sync-from on a clean worktree moves the files and the index together" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx = try SyncFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+
+    var errbuf: [512]u8 = undefined;
+    var stderr = std.Io.Writer.fixed(&errbuf);
+    try fx.run(gpa, io, &.{}, &stderr);
+
+    const file = try fx.tmp.dir.readFileAlloc(io, "f", gpa, .limited(64));
+    defer gpa.free(file);
+    try std.testing.expectEqualStrings("v2\n", file);
+    var index = try ziggit.WorktreeIndex.open(gpa, io, fx.repo.layout.git_dir, fx.repo.format);
+    defer index.deinit();
+    try std.testing.expect(index.find("f").?.oid.eql(fx.v2));
+    try std.testing.expectEqual(@as(usize, 2), index.entries.len);
 }
