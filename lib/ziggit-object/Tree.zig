@@ -81,7 +81,8 @@ pub const Tree = struct {
         return order(a, b) == .lt;
     }
 
-    fn order(a: Entry, b: Entry) std.math.Order {
+    /// Git's order for two entries: a directory name compares as if it ends with a slash.
+    pub fn order(a: Entry, b: Entry) std.math.Order {
         const min_len = @min(a.name.len, b.name.len);
         const common = std.mem.order(u8, a.name[0..min_len], b.name[0..min_len]);
         if (common != .eq) return common;

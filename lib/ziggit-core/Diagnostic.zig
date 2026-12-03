@@ -43,6 +43,9 @@ pub const Diagnostic = struct {
         patch_rejected,
         /// An argument or a combination of arguments the call cannot honour.
         invalid_argument,
+        /// Files in the worktree or the index hold local changes the call would
+        /// overwrite. `path` is the first such path and `detail` lists them all.
+        local_changes,
         io,
     };
 

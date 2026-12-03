@@ -1144,7 +1144,7 @@ fn walkDirectory(
                 };
                 defer gpa.free(content);
 
-                const staged = try cleanForStaging(gpa, path_buf[0..current_path_len], content, options);
+                const staged = try cleanForStaging(gpa, path_buf[0..current_path_len], content, options.attributes, options.core);
                 defer if (staged.owned) gpa.free(@constCast(staged.bytes));
                 const oid = try odb.write(.blob, staged.bytes, null);
 
@@ -1631,7 +1631,7 @@ test "a nested gitignore applies inside its own directory and nowhere else" {
 
 /// A worktree file's bytes after the clean direction, and whether they are
 /// a fresh allocation the caller has to free.
-const Cleaned = struct {
+pub const Cleaned = struct {
     bytes: []const u8,
     owned: bool,
 };
@@ -1641,15 +1641,16 @@ const Cleaned = struct {
 /// The order is git's: the encoding conversion happens on the worktree
 /// side, so decoding to UTF-8 comes first, then line endings and `$Id$`
 /// act on the UTF-8 a blob holds.
-fn cleanForStaging(
+pub fn cleanForStaging(
     gpa: Allocator,
     path: []const u8,
     content: []const u8,
-    options: StageOptions,
+    attributes: ?*const attr_mod.Attributes,
+    core: attr_mod.CoreConfig,
 ) Error!Cleaned {
-    const attrs: *const attr_mod.Attributes = options.attributes orelse
+    const attrs = attributes orelse
         return .{ .bytes = content, .owned = false };
-    const plan = attr_mod.plan(attrs.lookup(path), options.core);
+    const plan = attr_mod.plan(attrs.lookup(path), core);
     if (plan.filter != null) return error.UnsupportedFilter;
 
     var current = content;

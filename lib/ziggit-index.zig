@@ -11,6 +11,8 @@ pub const Index = index_mod.Index;
 pub const write = index_mod.write;
 pub const stageWorktree = index_mod.stageWorktree;
 pub const StageOptions = index_mod.StageOptions;
+pub const cleanForStaging = index_mod.cleanForStaging;
+pub const Cleaned = index_mod.Cleaned;
 
 test {
     _ = index_mod;
