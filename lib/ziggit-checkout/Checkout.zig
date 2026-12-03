@@ -130,7 +130,8 @@ pub const Strategy = struct {
     ///
     /// A path only the new tree names is a local change when the worktree
     /// already holds a file, a symlink or a non-empty directory there, even
-    /// if the file has the new content, the same as git.
+    /// if the file has the new content, unless the index holds that content
+    /// for the path, the same as git.
     ///
     /// A directory the new tree replaces with a file also counts as a local
     /// change when it holds anything the old tree did not track, unless
@@ -186,6 +187,10 @@ pub const Error = error{
     /// A path the sync would rewrite or remove holds content that is not
     /// what the old tree recorded, and `force` is off. Nothing was written.
     LocalChanges,
+    /// `sync_from` and `write_index_to` are set and the existing index holds
+    /// an unmerged entry. Nothing was written, the same as git, which asks
+    /// for the conflict to be resolved first.
+    UnmergedIndex,
 } || Odb.Error || Allocator.Error || index_mod.Error || attr_mod.EncodingError || attr_mod.FromTreeError;
 
 /// Writes the tree at `tree_oid` into `worktree`.
@@ -224,6 +229,25 @@ pub fn checkoutTree(
         };
     }
 
+    var existing_index: ?Index = null;
+    defer if (existing_index) |*i| i.deinit();
+    if (strategy.sync_from != null) {
+        if (strategy.write_index_to) |git_dir| {
+            existing_index = Index.open(gpa, io, git_dir, odb.format) catch |err| switch (err) {
+                error.IndexNotFound => null,
+                else => |e| return e,
+            };
+            if (existing_index) |idx| {
+                for (idx.entries) |e| {
+                    if (e.stage != .merged) {
+                        reportUnmerged(diag, gpa, e.path);
+                        return error.UnmergedIndex;
+                    }
+                }
+            }
+        }
+    }
+
     if (strategy.sync_from) |old_tree_oid| {
         var refused: std.ArrayList([]u8) = .empty;
         defer {
@@ -241,6 +265,7 @@ pub fn checkoutTree(
             .odb = odb,
             .filtering = if (filtering) |*f| f else null,
             .clean_attrs = if (clean_attrs) |*a| a else null,
+            .index = if (existing_index) |*i| i else null,
             .strategy = strategy,
             .diag = diag,
             .refused = &refused,
@@ -263,7 +288,11 @@ pub fn checkoutTree(
         for (entries.items) |*e| e.deinit(gpa);
         entries.deinit(gpa);
     }
-    try collectIndexEntries(gpa, io, odb, worktree, tree_oid, "", &entries, diag);
+    if (existing_index) |idx| {
+        try patchIndexEntries(gpa, io, odb, worktree, idx, strategy.sync_from.?, tree_oid, &entries, diag);
+    } else {
+        try collectIndexEntries(gpa, io, odb, worktree, tree_oid, "", &entries, diag);
+    }
 
     const index: Index = .{ .gpa = gpa, .entries = entries.items };
     try index_mod.write(index, io, git_dir, odb.format);
@@ -392,6 +421,9 @@ const Sync = struct {
     /// for the clean direction of the dirty check. Null when filters are off.
     clean_attrs: ?*const attr_mod.Attributes,
     strategy: Strategy,
+    /// The index the sync started from, for a path the new tree adds that the
+    /// user already staged with the new content. Null when none was given.
+    index: ?*const Index,
     diag: ?*?Diagnostic,
     /// Paths a write or a removal would destroy local work in. Owned.
     refused: *std.ArrayList([]u8),
@@ -604,14 +636,15 @@ fn noteRefused(s: *const Sync, name: []const u8, prefix: []const u8) Error!void 
 
 fn noteIfDirty(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []const u8) Error!void {
     if (s.strategy.force) return;
-    if (!try isDirty(s, dir, entry, prefix)) return;
+    if (!try isDirty(s, dir, entry, prefix, s.clean_attrs)) return;
     try noteRefused(s, entry.name, prefix);
 }
 
 /// A path only the new tree names. Without `force`, a file, a symlink or a
 /// non-empty directory already there is local work the write would destroy,
-/// even when its bytes match the new content, the same as git. An empty
-/// directory, and a directory where the new tree has a gitlink, are fine.
+/// even when its bytes match the new content, the same as git, unless the
+/// index already holds that content for the path. An empty directory, and a
+/// directory where the new tree has a gitlink, are fine.
 fn checkNewOnly(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []const u8) Error!void {
     if (s.strategy.force) return;
     switch (try statExisting(dir, s.io, entry.name)) {
@@ -634,8 +667,26 @@ fn checkNewOnly(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []co
                 if (try dirHoldsAnything(s, dir, entry.name)) try noteRefused(s, entry.name, prefix);
             },
         },
-        .file, .symlink, .other => try noteRefused(s, entry.name, prefix),
+        .file, .symlink => switch (entry.mode) {
+            .blob, .blob_executable, .symlink => {
+                if (!try stagedAsNew(s, dir, entry, prefix)) try noteRefused(s, entry.name, prefix);
+            },
+            .tree, .gitlink => try noteRefused(s, entry.name, prefix),
+        },
+        .other => try noteRefused(s, entry.name, prefix),
     }
+}
+
+/// True when the index already holds `entry` for its path and the worktree
+/// file matches it, so the write has nothing to destroy.
+fn stagedAsNew(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []const u8) Error!bool {
+    const index = s.index orelse return false;
+    const path = try joinPath(s.gpa, prefix, entry.name);
+    defer s.gpa.free(path);
+    const staged = index.find(path) orelse return false;
+    if (staged.stage != .merged or staged.mode != entry.mode or !staged.oid.eql(entry.oid)) return false;
+    const attrs: ?*const attr_mod.Attributes = if (s.filtering) |fl| &fl.attrs else null;
+    return !try isDirty(s, dir, entry, prefix, attrs);
 }
 
 /// For a directory the old tree held that the new tree replaces with a
@@ -712,7 +763,7 @@ fn dirHoldsAnything(s: *const Sync, dir: std.Io.Dir, name: []const u8) Error!boo
 /// run through the clean direction of the old tree's attributes and hashed,
 /// and the executable bit counts when `file_mode` is set. A path that is
 /// absent is not dirty, since there is nothing of the user's to lose.
-fn isDirty(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []const u8) Error!bool {
+fn isDirty(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []const u8, attrs: ?*const attr_mod.Attributes) Error!bool {
     const existing = try statExisting(dir, s.io, entry.name);
     if (existing == .absent) return false;
 
@@ -746,11 +797,21 @@ fn isDirty(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []const u
             const path = try joinPath(s.gpa, prefix, entry.name);
             defer s.gpa.free(path);
             const core: attr_mod.CoreConfig = if (s.strategy.filters == .apply) s.strategy.core else .{};
-            const cleaned = try index_mod.cleanForStaging(s.gpa, path, content, s.clean_attrs, core);
+            const cleaned = try index_mod.cleanForStaging(s.gpa, path, content, attrs, core);
             defer if (cleaned.owned) s.gpa.free(@constCast(cleaned.bytes));
             return !object_mod.loose.hash(s.odb.format, .blob, cleaned.bytes).eql(entry.oid);
         },
     }
+}
+
+fn reportUnmerged(diag: ?*?Diagnostic, gpa: Allocator, path: []const u8) void {
+    if (!core_mod.wants(diag)) return;
+    const owned = gpa.dupe(u8, path) catch return;
+    const detail = std.fmt.allocPrint(gpa, "the index has an unmerged entry for {s}", .{path}) catch {
+        gpa.free(owned);
+        return;
+    };
+    core_mod.report(diag, gpa, .{ .kind = .local_changes, .path = owned, .detail = detail });
 }
 
 fn reportLocalChanges(diag: ?*?Diagnostic, gpa: Allocator, paths: []const []u8) void {
@@ -767,9 +828,8 @@ fn reportLocalChanges(diag: ?*?Diagnostic, gpa: Allocator, paths: []const []u8) 
 /// Collects one index entry per blob and symlink the tree names, at any
 /// depth, stat-ing each written file for its stat block.
 ///
-/// A gitlink names a commit in another repository and is not a file here, so
-/// it contributes no entry, the same as git records for a submodule's
-/// worktree.
+/// A gitlink gets an entry too, with the commit id and the stat block of its
+/// directory, or a zero stat block when the directory is absent.
 fn collectIndexEntries(
     gpa: Allocator,
     io: std.Io,
@@ -801,14 +861,174 @@ fn collectIndexEntries(
                 defer gpa.free(path);
                 try collectIndexEntries(gpa, io, odb, worktree, entry.oid, path, out, diag);
             },
-            // Not a file in this worktree, so no entry, matching git.
-            .gitlink => gpa.free(path),
+            .gitlink => try out.append(gpa, gitlinkEntry(io, worktree, path, entry.oid)),
             .blob, .blob_executable, .symlink => {
-                const stat = worktree.statFile(io, path, .{}) catch return error.IoFailed;
+                const stat = worktree.statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+                    if (err == error.FileNotFound) {
+                        gpa.free(path);
+                        continue;
+                    }
+                    return error.IoFailed;
+                };
                 try out.append(gpa, .{
                     .path = path,
                     .oid = entry.oid,
                     .mode = entry.mode,
+                    .stage = .merged,
+                    .size = @truncate(stat.size),
+                    .stat = index_mod.statFromFile(stat),
+                });
+            },
+        }
+    }
+}
+
+/// Builds the index entry of a gitlink. `path` becomes the entry's.
+fn gitlinkEntry(io: std.Io, worktree: std.Io.Dir, path: []const u8, oid: Oid) IndexEntry {
+    const stat = worktree.statFile(io, path, .{}) catch null;
+    return .{
+        .path = path,
+        .oid = oid,
+        .mode = .gitlink,
+        .stage = .merged,
+        .size = if (stat) |s| @truncate(s.size) else 0,
+        .stat = if (stat) |s| index_mod.statFromFile(s) else std.mem.zeroes(index_mod.Stat),
+    };
+}
+
+/// Builds the entries of the index after a sync. An entry for a path both
+/// trees share is kept as it is, with its stat data. An entry for a path
+/// the trees differ on is dropped, and the new tree's files under that path
+/// are stat-ed again. An entry for a path no tree names stays, the same as
+/// `git read-tree -m -u`.
+fn patchIndexEntries(
+    gpa: Allocator,
+    io: std.Io,
+    odb: *Odb,
+    worktree: std.Io.Dir,
+    existing: Index,
+    old_oid: Oid,
+    new_oid: Oid,
+    out: *std.ArrayList(IndexEntry),
+    diag: ?*?Diagnostic,
+) Error!void {
+    var changed: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = changed.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        changed.deinit(gpa);
+    }
+    try collectChangedPaths(gpa, odb, old_oid, new_oid, "", &changed, diag);
+
+    for (existing.entries) |entry| {
+        if (isUnderChanged(&changed, entry.path)) continue;
+        const path = try gpa.dupe(u8, entry.path);
+        errdefer gpa.free(path);
+        var copy = entry;
+        copy.path = path;
+        try out.append(gpa, copy);
+    }
+
+    try addChangedEntries(gpa, io, odb, worktree, old_oid, new_oid, "", out, diag);
+}
+
+/// True when `path`, or a directory that holds it, is in `changed`.
+fn isUnderChanged(changed: *const std.StringHashMapUnmanaged(void), path: []const u8) bool {
+    if (changed.contains(path)) return true;
+    var end = path.len;
+    while (std.mem.lastIndexOfScalar(u8, path[0..end], '/')) |slash| {
+        if (changed.contains(path[0..slash])) return true;
+        end = slash;
+    }
+    return false;
+}
+
+/// Records every path where the two trees differ. A directory that changes
+/// type is recorded as the directory, which covers everything under it.
+fn collectChangedPaths(
+    gpa: Allocator,
+    odb: *Odb,
+    old_oid: Oid,
+    new_oid: Oid,
+    prefix: []const u8,
+    changed: *std.StringHashMapUnmanaged(void),
+    diag: ?*?Diagnostic,
+) Error!void {
+    var old = try readTree(gpa, odb, old_oid, diag);
+    defer old.deinit(gpa);
+    var new = try readTree(gpa, odb, new_oid, diag);
+    defer new.deinit(gpa);
+
+    for (old.tree.entries) |o| {
+        const path = try joinPath(gpa, prefix, o.name);
+        errdefer gpa.free(path);
+        if (new.tree.find(o.name)) |ne| {
+            if (ne.mode == o.mode and ne.oid.eql(o.oid)) {
+                gpa.free(path);
+                continue;
+            }
+            if (o.mode == .tree and ne.mode == .tree) {
+                try collectChangedPaths(gpa, odb, o.oid, ne.oid, path, changed, diag);
+                gpa.free(path);
+                continue;
+            }
+        }
+        try changed.put(gpa, path, {});
+    }
+    for (new.tree.entries) |ne| {
+        if (old.tree.find(ne.name) != null) continue;
+        const path = try joinPath(gpa, prefix, ne.name);
+        errdefer gpa.free(path);
+        try changed.put(gpa, path, {});
+    }
+}
+
+/// Adds the entries of the new tree for every path where the trees differ,
+/// stat-ing each file the sync wrote.
+fn addChangedEntries(
+    gpa: Allocator,
+    io: std.Io,
+    odb: *Odb,
+    worktree: std.Io.Dir,
+    old_oid: Oid,
+    new_oid: Oid,
+    prefix: []const u8,
+    out: *std.ArrayList(IndexEntry),
+    diag: ?*?Diagnostic,
+) Error!void {
+    var old = try readTree(gpa, odb, old_oid, diag);
+    defer old.deinit(gpa);
+    var new = try readTree(gpa, odb, new_oid, diag);
+    defer new.deinit(gpa);
+
+    for (new.tree.entries) |ne| {
+        const path = try joinPath(gpa, prefix, ne.name);
+        defer gpa.free(path);
+        if (old.tree.find(ne.name)) |o| {
+            if (o.mode == ne.mode and o.oid.eql(ne.oid)) continue;
+            if (o.mode == .tree and ne.mode == .tree) {
+                try addChangedEntries(gpa, io, odb, worktree, o.oid, ne.oid, path, out, diag);
+                continue;
+            }
+        }
+        switch (ne.mode) {
+            .tree => try collectIndexEntries(gpa, io, odb, worktree, ne.oid, path, out, diag),
+            .gitlink => {
+                const owned = try gpa.dupe(u8, path);
+                errdefer gpa.free(owned);
+                try out.append(gpa, gitlinkEntry(io, worktree, owned, ne.oid));
+            },
+            .blob, .blob_executable, .symlink => {
+                const stat = worktree.statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+                    if (err == error.FileNotFound) continue;
+                    return error.IoFailed;
+                };
+                const owned = try gpa.dupe(u8, path);
+                errdefer gpa.free(owned);
+                try out.append(gpa, .{
+                    .path = owned,
+                    .oid = ne.oid,
+                    .mode = ne.mode,
                     .stage = .merged,
                     .size = @truncate(stat.size),
                     .stat = index_mod.statFromFile(stat),
@@ -2697,4 +2917,368 @@ test "sync_from refuses a file standing where the new tree changes a directory" 
 
     try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, .{ .force = true, .sync_from = old_tree }, null);
     try expectFile(gpa, io, repo.worktree, "d/a", "v2\n");
+}
+
+test "sync_from patches the index and keeps the stat data of untouched paths" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const same = try repo.odb.write(.blob, "same\n", null);
+    const v1 = try repo.odb.write(.blob, "v1\n", null);
+    const v2 = try repo.odb.write(.blob, "v22\n", null);
+    const inner_blob = try repo.odb.write(.blob, "inner\n", null);
+    var inner_entries = [_]Tree.Entry{.{ .mode = .blob, .name = "x.txt", .oid = inner_blob }};
+    const inner = try writeTree(gpa, &repo.odb, &inner_entries);
+    var old_entries = [_]Tree.Entry{
+        .{ .mode = .tree, .name = "dir", .oid = inner },
+        .{ .mode = .blob, .name = "gone.txt", .oid = v1 },
+        .{ .mode = .blob, .name = "moves.txt", .oid = v1 },
+        .{ .mode = .blob, .name = "same.txt", .oid = same },
+    };
+    const old_tree = try writeTree(gpa, &repo.odb, &old_entries);
+    var new_entries = [_]Tree.Entry{
+        .{ .mode = .tree, .name = "dir", .oid = inner },
+        .{ .mode = .blob, .name = "fresh.txt", .oid = v2 },
+        .{ .mode = .blob, .name = "moves.txt", .oid = v2 },
+        .{ .mode = .blob, .name = "same.txt", .oid = same },
+    };
+    const new_tree = try writeTree(gpa, &repo.odb, &new_entries);
+
+    var with_index = populate;
+    with_index.write_index_to = tmp.dir;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, with_index, null);
+
+    // Mark the stat data of the shared paths so a second stat would show.
+    {
+        var idx = try Index.open(gpa, io, tmp.dir, .sha1);
+        defer idx.deinit();
+        const marked = try gpa.dupe(IndexEntry, idx.entries);
+        defer gpa.free(marked);
+        for (marked) |*e| e.stat.ino = 4242;
+        try index_mod.write(.{ .gpa = gpa, .entries = marked }, io, tmp.dir, .sha1);
+    }
+
+    with_index.sync_from = old_tree;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, null);
+
+    var idx = try Index.open(gpa, io, tmp.dir, .sha1);
+    defer idx.deinit();
+    try std.testing.expectEqual(@as(usize, 4), idx.entries.len);
+    try std.testing.expect(idx.find("gone.txt") == null);
+    try std.testing.expectEqual(@as(u32, 4242), idx.find("same.txt").?.stat.ino);
+    try std.testing.expectEqual(@as(u32, 4242), idx.find("dir/x.txt").?.stat.ino);
+    const moved = idx.find("moves.txt").?;
+    try std.testing.expect(moved.oid.eql(v2));
+    try std.testing.expect(moved.stat.ino != 4242);
+    try std.testing.expectEqual(@as(u32, 4), moved.size);
+    try std.testing.expect(idx.find("fresh.txt").?.oid.eql(v2));
+}
+
+test "sync_from refuses an index with an unmerged entry before it writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const v1 = try repo.odb.write(.blob, "v1\n", null);
+    const v2 = try repo.odb.write(.blob, "v2\n", null);
+    const old_tree = try oneEntryTree(gpa, &repo.odb, .blob, "f.txt", v1);
+    const new_tree = try oneEntryTree(gpa, &repo.odb, .blob, "f.txt", v2);
+
+    var with_index = populate;
+    with_index.write_index_to = tmp.dir;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, with_index, null);
+
+    var conflicted = [_]IndexEntry{.{
+        .path = "f.txt",
+        .oid = v1,
+        .mode = .blob,
+        .stage = .ours,
+        .size = 3,
+        .stat = std.mem.zeroes(index_mod.Stat),
+    }};
+    try index_mod.write(.{ .gpa = gpa, .entries = &conflicted }, io, tmp.dir, .sha1);
+
+    with_index.sync_from = old_tree;
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try std.testing.expectError(error.UnmergedIndex, checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, &diag));
+    try std.testing.expectEqual(Diagnostic.Kind.local_changes, diag.?.kind);
+    try std.testing.expectEqualStrings("f.txt", diag.?.path.?);
+    try expectFile(gpa, io, repo.worktree, "f.txt", "v1\n");
+}
+
+test "sync_from accepts a new path the index already holds with the new content" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |same| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try TestRepo.open(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+
+        const keep = try repo.odb.write(.blob, "keep\n", null);
+        const fresh = try repo.odb.write(.blob, "new\n", null);
+        const staged = try repo.odb.write(.blob, "mine\n", null);
+        const old_tree = try oneEntryTree(gpa, &repo.odb, .blob, "keep", keep);
+        var new_entries = [_]Tree.Entry{
+            .{ .mode = .blob, .name = "keep", .oid = keep },
+            .{ .mode = .blob, .name = "n", .oid = fresh },
+        };
+        const new_tree = try writeTree(gpa, &repo.odb, &new_entries);
+
+        var with_index = populate;
+        with_index.write_index_to = tmp.dir;
+        try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, with_index, null);
+        try repo.worktree.writeFile(io, .{ .sub_path = "n", .data = if (same) "new\n" else "mine\n" });
+
+        var kept = try Index.open(gpa, io, tmp.dir, .sha1);
+        defer kept.deinit();
+        var entries = [_]IndexEntry{
+            kept.entries[0],
+            .{
+                .path = "n",
+                .oid = if (same) fresh else staged,
+                .mode = .blob,
+                .stage = .merged,
+                .size = 4,
+                .stat = std.mem.zeroes(index_mod.Stat),
+            },
+        };
+        try index_mod.write(.{ .gpa = gpa, .entries = &entries }, io, tmp.dir, .sha1);
+
+        with_index.sync_from = old_tree;
+        if (!same) {
+            try std.testing.expectError(error.LocalChanges, checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, null));
+            try expectFile(gpa, io, repo.worktree, "n", "mine\n");
+            continue;
+        }
+        try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, null);
+        var idx = try Index.open(gpa, io, tmp.dir, .sha1);
+        defer idx.deinit();
+        try std.testing.expect(idx.find("n").?.oid.eql(fresh));
+        try std.testing.expectEqual(@as(u32, 4), idx.find("n").?.size);
+    }
+}
+
+test "the index patch skips a path the checkout did not write and records a dangling symlink" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const keep = try repo.odb.write(.blob, "keep\n", null);
+    const fresh = try repo.odb.write(.blob, "new\n", null);
+    const target = try repo.odb.write(.blob, "nowhere", null);
+    const old_tree = try oneEntryTree(gpa, &repo.odb, .blob, "keep", keep);
+    var new_entries = [_]Tree.Entry{
+        .{ .mode = .blob, .name = "keep", .oid = keep },
+        .{ .mode = .blob, .name = "n", .oid = fresh },
+        .{ .mode = .symlink, .name = "l", .oid = target },
+    };
+    const new_tree = try writeTree(gpa, &repo.odb, &new_entries);
+
+    var with_index = populate;
+    with_index.write_index_to = tmp.dir;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, with_index, null);
+
+    with_index.sync_from = old_tree;
+    with_index.recreate_missing = false;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, null);
+    var idx = try Index.open(gpa, io, tmp.dir, .sha1);
+    defer idx.deinit();
+    try std.testing.expect(idx.find("n") == null);
+    try std.testing.expect(idx.find("l") == null);
+    try std.testing.expect(idx.find("keep") != null);
+
+    with_index.recreate_missing = true;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, null);
+    var after = try Index.open(gpa, io, tmp.dir, .sha1);
+    defer after.deinit();
+    try std.testing.expect(after.find("n").?.oid.eql(fresh));
+    try std.testing.expect(after.find("l").?.oid.eql(target));
+}
+
+test "collectChangedPaths frees every path when a subtree is missing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const blob = try repo.odb.write(.blob, "x\n", null);
+    const present = try oneEntryTree(gpa, &repo.odb, .blob, "x", blob);
+    const missing = try Oid.parse(.sha1, "2222222222222222222222222222222222222222");
+    const old_tree = try oneEntryTree(gpa, &repo.odb, .tree, "d", present);
+    const new_tree = try oneEntryTree(gpa, &repo.odb, .tree, "d", missing);
+
+    var changed: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = changed.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        changed.deinit(gpa);
+    }
+    if (collectChangedPaths(gpa, &repo.odb, old_tree, new_tree, "", &changed, null)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+fn markStat(gpa: Allocator, io: std.Io, git_dir: std.Io.Dir, ino: u32) !void {
+    var idx = try Index.open(gpa, io, git_dir, .sha1);
+    defer idx.deinit();
+    const marked = try gpa.dupe(IndexEntry, idx.entries);
+    defer gpa.free(marked);
+    for (marked) |*e| e.stat.ino = ino;
+    try index_mod.write(.{ .gpa = gpa, .entries = marked }, io, git_dir, .sha1);
+}
+
+test "a patched index equals a full rebuild of the new tree" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const commit = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    const commit2 = try Oid.parse(.sha1, "3333333333333333333333333333333333333333");
+    const v1 = try repo.odb.write(.blob, "v1\n", null);
+    const v2 = try repo.odb.write(.blob, "v22\n", null);
+    const same = try repo.odb.write(.blob, "same\n", null);
+
+    const a_dir = try oneEntryTree(gpa, &repo.odb, .blob, "x", v1);
+    const b_dir = try oneEntryTree(gpa, &repo.odb, .blob, "y", v1);
+    var c_old_entries = [_]Tree.Entry{
+        .{ .mode = .blob, .name = "k1", .oid = same },
+        .{ .mode = .blob, .name = "k2", .oid = v1 },
+    };
+    const c_old = try writeTree(gpa, &repo.odb, &c_old_entries);
+    var c_new_entries = [_]Tree.Entry{
+        .{ .mode = .blob, .name = "k1", .oid = same },
+        .{ .mode = .blob, .name = "k2", .oid = v2 },
+    };
+    const c_new = try writeTree(gpa, &repo.odb, &c_new_entries);
+
+    var old_entries = [_]Tree.Entry{
+        .{ .mode = .tree, .name = "a", .oid = a_dir },
+        .{ .mode = .blob, .name = "b", .oid = v1 },
+        .{ .mode = .tree, .name = "c", .oid = c_old },
+        .{ .mode = .blob, .name = "c.c", .oid = same },
+        .{ .mode = .blob, .name = "cd", .oid = same },
+        .{ .mode = .gitlink, .name = "keep", .oid = commit },
+        .{ .mode = .gitlink, .name = "gone", .oid = commit },
+    };
+    const old_tree = try writeTree(gpa, &repo.odb, &old_entries);
+    var new_entries = [_]Tree.Entry{
+        .{ .mode = .blob, .name = "a", .oid = v2 },
+        .{ .mode = .tree, .name = "b", .oid = b_dir },
+        .{ .mode = .tree, .name = "c", .oid = c_new },
+        .{ .mode = .blob, .name = "c.c", .oid = same },
+        .{ .mode = .blob, .name = "cd", .oid = same },
+        .{ .mode = .gitlink, .name = "keep", .oid = commit },
+        .{ .mode = .gitlink, .name = "added", .oid = commit2 },
+    };
+    const new_tree = try writeTree(gpa, &repo.odb, &new_entries);
+
+    var with_index = populate;
+    with_index.write_index_to = tmp.dir;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, with_index, null);
+    try markStat(gpa, io, tmp.dir, 4242);
+
+    with_index.sync_from = old_tree;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, with_index, null);
+
+    var patched = try Index.open(gpa, io, tmp.dir, .sha1);
+    defer patched.deinit();
+
+    var rebuilt: std.ArrayList(IndexEntry) = .empty;
+    defer {
+        for (rebuilt.items) |*e| e.deinit(gpa);
+        rebuilt.deinit(gpa);
+    }
+    try collectIndexEntries(gpa, io, &repo.odb, repo.worktree, new_tree, "", &rebuilt, null);
+    std.mem.sort(IndexEntry, rebuilt.items, {}, struct {
+        fn lessThan(_: void, l: IndexEntry, r: IndexEntry) bool {
+            return std.mem.order(u8, l.path, r.path) == .lt;
+        }
+    }.lessThan);
+
+    try std.testing.expectEqual(rebuilt.items.len, patched.entries.len);
+    for (rebuilt.items, patched.entries) |want, got| {
+        try std.testing.expectEqualStrings(want.path, got.path);
+        try std.testing.expect(want.oid.eql(got.oid));
+        try std.testing.expectEqual(want.mode, got.mode);
+    }
+
+    const kept = [_][]const u8{ "c/k1", "c.c", "cd", "keep" };
+    for (kept) |path| try std.testing.expectEqual(@as(u32, 4242), patched.find(path).?.stat.ino);
+    const touched = [_][]const u8{ "a", "b/y", "c/k2", "added" };
+    for (touched) |path| try std.testing.expect(patched.find(path).?.stat.ino != 4242);
+
+    try std.testing.expect(patched.find("gone") == null);
+    try std.testing.expect(patched.find("a/x") == null);
+    try std.testing.expect(patched.find("b") == null);
+    const added = patched.find("added").?;
+    try std.testing.expectEqual(core_mod.FileMode.gitlink, added.mode);
+    try std.testing.expect(added.oid.eql(commit2));
+}
+
+test "an index written for a tree with a gitlink keeps the entry without a directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const commit = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    const link_tree = try oneEntryTree(gpa, &repo.odb, .gitlink, "s", commit);
+    var out: std.ArrayList(IndexEntry) = .empty;
+    defer {
+        for (out.items) |*e| e.deinit(gpa);
+        out.deinit(gpa);
+    }
+    try collectIndexEntries(gpa, io, &repo.odb, repo.worktree, link_tree, "", &out, null);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqual(core_mod.FileMode.gitlink, out.items[0].mode);
+    try std.testing.expectEqual(@as(u32, 0), out.items[0].stat.ino);
+}
+
+test "sync_from writes the tree blob oid to the index when filters change the file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try TestRepo.open(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+
+    const v1 = try repo.odb.write(.blob, "a\nb\n", null);
+    const v2 = try repo.odb.write(.blob, "c\nd\n", null);
+    const old_tree = try oneEntryTree(gpa, &repo.odb, .blob, "f", v1);
+    const new_tree = try oneEntryTree(gpa, &repo.odb, .blob, "f", v2);
+
+    var strategy = populate;
+    strategy.write_index_to = tmp.dir;
+    strategy.filters = .apply;
+    strategy.core = .{ .autocrlf = .on };
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, strategy, null);
+
+    strategy.sync_from = old_tree;
+    try checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, strategy, null);
+    try expectFile(gpa, io, repo.worktree, "f", "c\r\nd\r\n");
+
+    var idx = try Index.open(gpa, io, tmp.dir, .sha1);
+    defer idx.deinit();
+    try std.testing.expectEqual(@as(usize, 1), idx.entries.len);
+    try std.testing.expect(idx.find("f").?.oid.eql(v2));
+    try std.testing.expectEqual(@as(u32, 6), idx.find("f").?.size);
 }
