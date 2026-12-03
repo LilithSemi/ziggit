@@ -108,6 +108,9 @@ pub const PushUpdate = @import("ziggit-push").Update;
 pub const PushReport = @import("ziggit-push").Report;
 pub const PushRefStatus = @import("ziggit-push").RefStatus;
 pub const PushError = @import("ziggit-push").PushError;
+pub const pushLocal = @import("ziggit-push").pushLocal;
+pub const PushLocalOptions = @import("ziggit-push").LocalOptions;
+pub const PushLocalError = @import("ziggit-push").LocalError;
 
 pub const UrlKind = @import("ziggit-fetch").UrlKind;
 pub const classifyUrl = @import("ziggit-fetch").classifyUrl;

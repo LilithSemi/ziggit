@@ -27,6 +27,11 @@ pub const LeaseFailure = send_mod.LeaseFailure;
 pub const checkLeases = send_mod.checkLeases;
 pub const writeRequest = send_mod.writeRequest;
 
+const local_mod = @import("ziggit-push/local.zig");
+pub const LocalError = local_mod.Error;
+pub const LocalOptions = local_mod.LocalOptions;
+pub const pushLocal = local_mod.pushLocal;
+
 const objects_mod = @import("ziggit-push/objects.zig");
 pub const ObjectsError = objects_mod.Error;
 pub const collectObjects = objects_mod.collect;
@@ -37,4 +42,5 @@ test {
     _ = protocol_mod;
     _ = send_mod;
     _ = pusher_mod;
+    _ = local_mod;
 }

@@ -112,7 +112,7 @@ fn walk(
 /// Every id an object names directly. A gitlink entry names a commit in
 /// the submodule's own repository, which this one never holds and the
 /// remote never wants in this pack, so it is left out.
-fn pointsAt(
+pub fn pointsAt(
     gpa: Allocator,
     f: Format,
     kind: ObjectKind,
