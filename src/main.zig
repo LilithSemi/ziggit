@@ -1373,10 +1373,7 @@ fn pushOverUrl(
             defer ssh.deinit();
             break :blk ziggit.push(gpa, &repo.odb, repo.odb.format, ssh.transport(), updates, diag);
         },
-        // A push to a path on this filesystem would need receive-pack's
-        // work done locally rather than a protocol, which is a different
-        // piece of work from this one.
-        .local => error.UnsupportedProtocol,
+        .local => |path| ziggit.pushLocal(gpa, io, &repo.odb, repo.odb.format, path, updates, .{ .committer = repo.refs.committer }, diag),
         .unknown => error.UnsupportedProtocol,
     };
 }
@@ -1430,6 +1427,56 @@ test "push over ssh with no HOME says why" {
     );
     defer diag.?.deinit(gpa);
     try std.testing.expect(std.mem.indexOf(u8, diag.?.detail.?, "HOME is not set") != null);
+}
+
+test "push to a bare path and to a file url updates the target ref" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var src_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer src_tmp.cleanup();
+    var dst_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer dst_tmp.cleanup();
+    try Repository.init(gpa, io, src_tmp.dir, .{ .initial_branch = "main", .bare = true });
+    try Repository.init(gpa, io, dst_tmp.dir, .{ .initial_branch = "main", .bare = true });
+
+    var diag: ?Diagnostic = null;
+    var layout = try ziggit.discover(gpa, io, src_tmp.dir, .{}, &diag);
+    var repo = Repository.open(gpa, io, layout, .{}, &diag) catch |err| {
+        layout.deinit(io);
+        return err;
+    };
+    defer repo.deinit();
+
+    const tree = try repo.odb.write(.tree, "", null);
+    var hex: [Oid.max_formatted_length]u8 = undefined;
+    const body = try std.fmt.allocPrint(gpa, "tree {s}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nm\n", .{tree.toHex(&hex)});
+    defer gpa.free(body);
+    const commit = try repo.odb.write(.commit, body, null);
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try dst_tmp.dir.realPath(io, &path_buf);
+    const path = path_buf[0..path_len];
+    const file_url = try std.fmt.allocPrint(gpa, "file://{s}", .{path});
+    defer gpa.free(file_url);
+
+    const zero = Oid.zero(repo.odb.format);
+    const first = [_]ziggit.PushUpdate{.{ .name = "refs/heads/a", .new = commit, .expected_old = zero }};
+    var r1 = try pushOverUrl(gpa, io, .{}, &repo, path, &first, &diag);
+    defer r1.deinit();
+    try std.testing.expect(r1.ok());
+
+    const second = [_]ziggit.PushUpdate{.{ .name = "refs/heads/b", .new = commit, .expected_old = zero }};
+    var r2 = try pushOverUrl(gpa, io, .{}, &repo, file_url, &second, &diag);
+    defer r2.deinit();
+    try std.testing.expect(r2.ok());
+
+    const dst_layout = try ziggit.discover(gpa, io, dst_tmp.dir, .{}, &diag);
+    var dst = try Repository.open(gpa, io, dst_layout, .{}, &diag);
+    defer dst.deinit();
+    const got_a = try ziggit.resolve(gpa, &dst, "refs/heads/a", &diag);
+    const got_b = try ziggit.resolve(gpa, &dst, "refs/heads/b", &diag);
+    try std.testing.expect(got_a.eql(commit));
+    try std.testing.expect(got_b.eql(commit));
 }
 
 test "the ssh policy treats an empty SSH_AUTH_SOCK as unset" {
