@@ -80,12 +80,10 @@ pub const Conflict = struct {
 };
 
 pub const Options = struct {
-    /// Accepted and **not yet honoured**: rename detection is wired up in a
-    /// later change. A renamed path currently reads as a delete plus an
-    /// add, which conflicts where git merges cleanly. It never produces a
-    /// wrong merge, only a pessimistic one.
+    /// Pairs a delete with an add of similar content as a rename. With no
+    /// base there is nothing to pair, so this has no effect.
     find_renames: bool = true,
-    /// libgit2's defaults, used once renames are honoured.
+    /// libgit2's defaults.
     rename_threshold: u8 = 50,
     target_limit: usize = 200,
     /// Null is libgit2's unlimited.
