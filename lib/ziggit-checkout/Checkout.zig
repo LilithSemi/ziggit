@@ -136,7 +136,10 @@ pub const Strategy = struct {
     /// A directory the new tree replaces with a file also counts as a local
     /// change when it holds anything the old tree did not track, unless
     /// `force` is set, the same as git. A gitlink replaced by something
-    /// else is refused when its directory is not empty, even with `force`.
+    /// else is refused when its directory is not empty, unless `force` is
+    /// set. With `force`, a file in its place deletes the submodule's whole
+    /// checkout and a directory in its place is written into it, the same
+    /// as git.
     /// The old tree's attributes decide the clean direction, and a changed
     /// executable bit counts when `file_mode` is set.
     ///
@@ -588,10 +591,10 @@ fn syncBoth(
     }
 
     if (old.mode == .gitlink and new.mode != .gitlink) {
-        // The directory is another repository's checkout. Only an empty
-        // one is replaced, whatever `force` says.
+        // The directory is another repository's checkout. A non-empty one
+        // is replaced only with `force`.
         switch (phase) {
-            .check => if (try dirHoldsAnything(s, dir, old.name)) try noteRefused(s, old.name, prefix),
+            .check => if (!s.strategy.force and try dirHoldsAnything(s, dir, old.name)) try noteRefused(s, old.name, prefix),
             .remove => if (try statExisting(dir, s.io, old.name) == .directory) {
                 dir.deleteDir(s.io, old.name) catch |err| switch (err) {
                     error.DirNotEmpty, error.FileNotFound => {},
@@ -692,7 +695,7 @@ fn stagedAsNew(s: *const Sync, dir: std.Io.Dir, entry: Tree.Entry, prefix: []con
 /// For a directory the old tree held that the new tree replaces with a
 /// non-directory: refuses when the worktree directory holds anything the
 /// old tree did not track, since replacing it would delete that work. A
-/// submodule checkout inside is refused even with `force`.
+/// submodule checkout inside counts as untracked.
 fn noteIfLosesWork(s: *const Sync, dir: std.Io.Dir, old: Tree.Entry, prefix: []const u8) Error!void {
     switch (try statExisting(dir, s.io, old.name)) {
         .absent => return,
@@ -704,50 +707,32 @@ fn noteIfLosesWork(s: *const Sync, dir: std.Io.Dir, old: Tree.Entry, prefix: []c
     }
     var sub = dir.openDir(s.io, old.name, .{ .iterate = true }) catch return error.IoFailed;
     defer sub.close(s.io);
-    const verdict = try scanDirectory(s, sub, old.oid);
-    if (verdict == .tracked) return;
-    if (verdict == .untracked and s.strategy.force) return;
+    if (s.strategy.force or !try holdsUntracked(s, sub, old.oid)) return;
     try noteRefused(s, old.name, prefix);
 }
 
-const ScanVerdict = enum { tracked, untracked, submodule };
-
-/// Compares the contents of `dir` with the tree `tree_oid`. Names the tree
-/// does not hold are `untracked`. A non-empty directory where the tree has
-/// a gitlink is `submodule`, which outranks `untracked`.
-fn scanDirectory(s: *const Sync, dir: std.Io.Dir, tree_oid: Oid) Error!ScanVerdict {
+/// True when `dir` holds a name the tree `tree_oid` does not, or a
+/// non-empty directory where the tree has a gitlink.
+fn holdsUntracked(s: *const Sync, dir: std.Io.Dir, tree_oid: Oid) Error!bool {
     var tree = try readTree(s.gpa, s.odb, tree_oid, s.diag);
     defer tree.deinit(s.gpa);
 
-    var verdict: ScanVerdict = .tracked;
     var it = dir.iterate();
     while (it.next(s.io) catch return error.IoFailed) |item| {
-        const entry = tree.tree.find(item.name) orelse {
-            verdict = .untracked;
-            continue;
-        };
+        const entry = tree.tree.find(item.name) orelse return true;
         const kind = try statExisting(dir, s.io, item.name);
         switch (entry.mode) {
             .tree => {
-                if (kind != .directory) {
-                    verdict = .untracked;
-                    continue;
-                }
+                if (kind != .directory) return true;
                 var sub = dir.openDir(s.io, item.name, .{ .iterate = true }) catch return error.IoFailed;
                 defer sub.close(s.io);
-                switch (try scanDirectory(s, sub, entry.oid)) {
-                    .tracked => {},
-                    .untracked => verdict = .untracked,
-                    .submodule => return .submodule,
-                }
+                if (try holdsUntracked(s, sub, entry.oid)) return true;
             },
-            .gitlink => if (kind == .directory and try dirHoldsAnything(s, dir, item.name)) return .submodule,
-            .blob, .blob_executable, .symlink => if (kind == .directory) {
-                verdict = .untracked;
-            },
+            .gitlink => if (kind == .directory and try dirHoldsAnything(s, dir, item.name)) return true,
+            .blob, .blob_executable, .symlink => if (kind == .directory) return true,
         }
     }
-    return verdict;
+    return false;
 }
 
 fn dirHoldsAnything(s: *const Sync, dir: std.Io.Dir, name: []const u8) Error!bool {
@@ -2750,7 +2735,56 @@ test "sync_from refuses a dirty file inside a directory the new tree replaces" {
     }
 }
 
-test "sync_from never deletes the checkout of a gitlink" {
+test "sync_from replaces the checkout of a gitlink only with force" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const commit = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    const Target = enum { file, dir, dropped };
+    for ([_]bool{ false, true }) |force| for ([_]Target{ .file, .dir, .dropped }) |target| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try TestRepo.open(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+
+        const blob = try repo.odb.write(.blob, "x\n", null);
+        const link_tree = try oneEntryTree(gpa, &repo.odb, .gitlink, "s", commit);
+        const dir_tree = try oneEntryTree(gpa, &repo.odb, .blob, "x", blob);
+        const new_tree = switch (target) {
+            .file => try oneEntryTree(gpa, &repo.odb, .blob, "s", blob),
+            .dir => try oneEntryTree(gpa, &repo.odb, .tree, "s", dir_tree),
+            .dropped => try writeTree(gpa, &repo.odb, &[_]Tree.Entry{}),
+        };
+
+        try checkoutTree(gpa, io, &repo.odb, repo.worktree, link_tree, populate, null);
+        try repo.worktree.createDirPath(io, "s/.git");
+        try repo.worktree.writeFile(io, .{ .sub_path = "s/.git/HEAD", .data = "ref\n" });
+
+        var diag: ?Diagnostic = null;
+        defer if (diag) |*d| d.deinit(gpa);
+        const result = checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, .{
+            .force = force,
+            .sync_from = link_tree,
+        }, &diag);
+
+        if (target == .dropped) {
+            try result;
+            try expectFile(gpa, io, repo.worktree, "s/.git/HEAD", "ref\n");
+        } else if (!force) {
+            try std.testing.expectError(error.LocalChanges, result);
+            try std.testing.expectEqualStrings("s", diag.?.path.?);
+            try expectFile(gpa, io, repo.worktree, "s/.git/HEAD", "ref\n");
+        } else if (target == .file) {
+            try result;
+            try expectFile(gpa, io, repo.worktree, "s", "x\n");
+        } else {
+            try result;
+            try expectFile(gpa, io, repo.worktree, "s/x", "x\n");
+            try expectFile(gpa, io, repo.worktree, "s/.git/HEAD", "ref\n");
+        }
+    };
+}
+
+test "sync_from replaces a directory holding a gitlink checkout only with force" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const commit = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
@@ -2762,29 +2796,27 @@ test "sync_from never deletes the checkout of a gitlink" {
 
         const blob = try repo.odb.write(.blob, "x\n", null);
         const link_tree = try oneEntryTree(gpa, &repo.odb, .gitlink, "s", commit);
-        const file_tree = try oneEntryTree(gpa, &repo.odb, .blob, "s", blob);
-        const dir_tree = try oneEntryTree(gpa, &repo.odb, .blob, "x", blob);
-        const sub_tree = try oneEntryTree(gpa, &repo.odb, .tree, "s", dir_tree);
+        const old_tree = try oneEntryTree(gpa, &repo.odb, .tree, "d", link_tree);
+        const new_tree = try oneEntryTree(gpa, &repo.odb, .blob, "d", blob);
 
-        try checkoutTree(gpa, io, &repo.odb, repo.worktree, link_tree, populate, null);
-        try repo.worktree.createDirPath(io, "s/.git");
-        try repo.worktree.writeFile(io, .{ .sub_path = "s/.git/HEAD", .data = "ref\n" });
+        try checkoutTree(gpa, io, &repo.odb, repo.worktree, old_tree, populate, null);
+        try repo.worktree.createDirPath(io, "d/s/.git");
+        try repo.worktree.writeFile(io, .{ .sub_path = "d/s/.git/HEAD", .data = "ref\n" });
 
-        for ([_]Oid{ file_tree, sub_tree }) |target| {
-            var diag: ?Diagnostic = null;
-            defer if (diag) |*d| d.deinit(gpa);
-            try std.testing.expectError(error.LocalChanges, checkoutTree(gpa, io, &repo.odb, repo.worktree, target, .{
-                .force = force,
-                .sync_from = link_tree,
-            }, &diag));
-            try std.testing.expectEqualStrings("s", diag.?.path.?);
-            try expectFile(gpa, io, repo.worktree, "s/.git/HEAD", "ref\n");
+        var diag: ?Diagnostic = null;
+        defer if (diag) |*d| d.deinit(gpa);
+        const result = checkoutTree(gpa, io, &repo.odb, repo.worktree, new_tree, .{
+            .force = force,
+            .sync_from = old_tree,
+        }, &diag);
+        if (force) {
+            try result;
+            try expectFile(gpa, io, repo.worktree, "d", "x\n");
+        } else {
+            try std.testing.expectError(error.LocalChanges, result);
+            try std.testing.expectEqualStrings("d", diag.?.path.?);
+            try expectFile(gpa, io, repo.worktree, "d/s/.git/HEAD", "ref\n");
         }
-
-        // Dropping the entry leaves the directory alone.
-        const empty = try writeTree(gpa, &repo.odb, &[_]Tree.Entry{});
-        try checkoutTree(gpa, io, &repo.odb, repo.worktree, empty, .{ .force = force, .sync_from = link_tree }, null);
-        try expectFile(gpa, io, repo.worktree, "s/.git/HEAD", "ref\n");
     }
 }
 
