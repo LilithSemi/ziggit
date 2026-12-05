@@ -191,9 +191,7 @@ pub const Ssh = struct {
     /// transport cannot use is `error.AuthRequired`.
     pub fn open(gpa: Allocator, io: std.Io, url: []const u8, options: Options, ssh: SshOptions) Error!Ssh {
         const parsed = try parseUrl(url, ssh.default_user);
-        if (options.addresses) |list| {
-            if (list.len == 0 or list.len > transport_mod.max_pinned_addresses) return error.ProtocolError;
-        }
+        if (options.addresses) |list| try transport_mod.checkPinnedAddresses(list);
 
         const cb = options.credentials orelse return error.AuthRequired;
         const cred = cb(options.credentials_ctx, url, parsed.host, .{

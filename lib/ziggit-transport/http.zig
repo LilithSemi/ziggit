@@ -68,7 +68,6 @@ pub const Http = struct {
     /// The `connect_to` entry `options.addresses` makes. Its host borrows
     /// from `base_url`.
     pin: zurl.Transfer.HostOverride,
-    pinned: bool,
 
     /// Opens no connection. `capabilities` and `command` are what touch
     /// the network; this only prepares the client that will.
@@ -87,6 +86,7 @@ pub const Http = struct {
 
         var pin: zurl.Transfer.HostOverride = .{};
         if (options.addresses) |list| {
+            try transport_mod.checkPinnedAddresses(list);
             if (options.proxy_url != null) return error.ConflictingOptions;
             const uri = std.Uri.parse(owned) catch return error.ProtocolError;
             const host_text = switch (uri.host orelse return error.ProtocolError) {
@@ -107,7 +107,6 @@ pub const Http = struct {
             .client = zurl.Client.init(gpa, io),
             .proxy = proxy,
             .pin = pin,
-            .pinned = options.addresses != null,
         };
     }
 
@@ -160,7 +159,7 @@ pub const Http = struct {
             // proxy the caller named answers for both.
             .proxy = h.proxy,
             .proxy_tls = h.proxy,
-            .connect_to = if (h.pinned) (&h.pin)[0..1] else &.{},
+            .connect_to = if (h.options.addresses != null) (&h.pin)[0..1] else &.{},
         };
     }
 };
@@ -385,10 +384,10 @@ fn performWithAuth(
 
         var zdiag: zurl.Diagnostics = .{};
         const resp = h.client.perform(current_url, zopts, &zdiag) catch |err| {
-            if (err == error.UnsupportedProtocol) if (zdiag.message) |message| {
-                recordMessage(gpa, diag, message);
+            if (err == error.UnsupportedProtocol and h.options.addresses != null and zdiag.message != null) {
+                recordMessage(gpa, diag, zdiag.message.?);
                 return error.ProtocolError;
-            };
+            }
             return mapZurlError(gpa, err, diag);
         };
 
@@ -1308,4 +1307,22 @@ test "a redirect off the pinned address is refused before a second request" {
         diag.?.detail.?,
         "a redirect may not leave the addresses this transfer is pinned to",
     ) != null);
+}
+
+test "a pinned list that is empty or too long is refused before any request" {
+    const gpa = testing.allocator;
+
+    var server: TestServer = undefined;
+    try server.start(&.{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+    defer server.stop();
+
+    const url = try std.fmt.allocPrint(gpa, "http://pinned.invalid:{d}/repo", .{server.port()});
+    defer gpa.free(url);
+
+    const empty: []const std.Io.net.IpAddress = &.{};
+    try testing.expectError(error.ProtocolError, Http.open(gpa, testing.io, url, .{ .addresses = empty }));
+
+    const long: [transport_mod.max_pinned_addresses + 1]std.Io.net.IpAddress = @splat(try .parse("127.0.0.1", 0));
+    try testing.expectError(error.ProtocolError, Http.open(gpa, testing.io, url, .{ .addresses = &long }));
+    try testing.expect(server.requestHead(0) == null);
 }

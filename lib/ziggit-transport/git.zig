@@ -302,7 +302,7 @@ fn dial(io: std.Io, parsed: ParsedUrl, addresses: ?[]const std.Io.net.IpAddress)
             return error.NetworkFailed;
         return address.connect(io, options) catch error.NetworkFailed;
     };
-    if (list.len == 0 or list.len > transport_mod.max_pinned_addresses) return error.ProtocolError;
+    try transport_mod.checkPinnedAddresses(list);
     for (list) |entry| {
         var address = entry;
         address.setPort(parsed.port);

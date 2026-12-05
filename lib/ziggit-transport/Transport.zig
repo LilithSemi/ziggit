@@ -40,6 +40,11 @@ pub const Progress = struct {
 /// The most addresses one pinned transfer may list.
 pub const max_pinned_addresses = 32;
 
+/// Refuses an address list that is empty or longer than `max_pinned_addresses`.
+pub fn checkPinnedAddresses(list: []const std.Io.net.IpAddress) Error!void {
+    if (list.len == 0 or list.len > max_pinned_addresses) return error.ProtocolError;
+}
+
 /// Every network setting one operation uses. Nothing here is a process
 /// global: a caller that runs two fetches at once, against two hosts,
 /// gives each its own `Options` and never reaches for a shared one.
@@ -63,7 +68,9 @@ pub const Options = struct {
     follow_redirects: u8 = 10,
     /// Addresses to connect to in place of a lookup of the url's host. The
     /// url's name keeps the Host header, the TLS name and the certificate
-    /// check. A proxy cannot be given with it.
+    /// check. A proxy cannot be given with it. The list must outlive the
+    /// transport. Every url opened with these options dials this list, a
+    /// submodule url too.
     addresses: ?[]const std.Io.net.IpAddress = null,
 };
 
