@@ -37,6 +37,9 @@ pub const Progress = struct {
     onBytes: *const fn (ctx: ?*anyopaque, received: u64, total: ?u64) void,
 };
 
+/// The most addresses one pinned transfer may list.
+pub const max_pinned_addresses = 32;
+
 /// Every network setting one operation uses. Nothing here is a process
 /// global: a caller that runs two fetches at once, against two hosts,
 /// gives each its own `Options` and never reaches for a shared one.

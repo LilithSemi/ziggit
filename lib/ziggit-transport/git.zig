@@ -64,23 +64,17 @@ pub const Git = struct {
     state: *State,
 
     /// Connects to the daemon at `url` (`git://host[:port]/path`) and asks
-    /// it for `service` on that path.
-    ///
-    /// **This takes a `Service` rather than an `Options`, unlike
-    /// `Http.open` and `Ssh.open`.** The service is the one setting this
-    /// transport can act on, so it is the one it accepts. Of the rest, not
-    /// one field can be honoured here today: credentials have nothing
-    /// to authenticate to, the proxy, CA and redirect settings are HTTP's
-    /// alone, and the connect timeout is refused by `std.Io` itself (see
-    /// below). Taking the struct and ignoring it would be an option a
-    /// caller can set and this code silently drops, which is a bug this
-    /// project has shipped more than once. The parameter comes back when
-    /// there is something for it to control.
-    pub fn open(gpa: Allocator, io: std.Io, url: []const u8, service: Service) Error!Git {
+    /// it for `service` on that path. With `addresses` set, the dial goes to
+    /// those addresses in order and the url's host is not looked up. Other
+    /// `Options` fields do not apply to git://.
+    pub fn open(
+        gpa: Allocator,
+        io: std.Io,
+        url: []const u8,
+        service: Service,
+        addresses: ?[]const std.Io.net.IpAddress,
+    ) Error!Git {
         const parsed = try parseUrl(url);
-
-        const address = std.Io.net.IpAddress.resolve(io, parsed.host, parsed.port) catch
-            return error.NetworkFailed;
 
         const state = gpa.create(State) catch return error.OutOfMemory;
         errdefer gpa.destroy(state);
@@ -104,10 +98,7 @@ pub const Git = struct {
         // crashing, and it beats saying nothing: a caller that sets the
         // field is entitled to know it does nothing here. Revisit when
         // that TODO is implemented.
-        state.stream = address.connect(io, .{
-            .mode = .stream,
-            .timeout = .none,
-        }) catch return error.NetworkFailed;
+        state.stream = try dial(io, parsed, addresses);
         errdefer state.stream.close(io);
 
         try writeRequest(io, &state.stream, service, parsed);
@@ -302,6 +293,24 @@ fn buildRequest(buf: *[max_request_len]u8, service: Service, parsed: ParsedUrl) 
     return buf[0..total];
 }
 
+/// Connects to the first address in `addresses` that answers, or to the
+/// url's host when `addresses` is null.
+fn dial(io: std.Io, parsed: ParsedUrl, addresses: ?[]const std.Io.net.IpAddress) Error!std.Io.net.Stream {
+    const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .timeout = .none };
+    const list = addresses orelse {
+        const address = std.Io.net.IpAddress.resolve(io, parsed.host, parsed.port) catch
+            return error.NetworkFailed;
+        return address.connect(io, options) catch error.NetworkFailed;
+    };
+    if (list.len == 0 or list.len > transport_mod.max_pinned_addresses) return error.ProtocolError;
+    for (list) |entry| {
+        var address = entry;
+        address.setPort(parsed.port);
+        return address.connect(io, options) catch continue;
+    }
+    return error.NetworkFailed;
+}
+
 fn writeRequest(io: std.Io, stream: *std.Io.net.Stream, service: Service, parsed: ParsedUrl) Error!void {
     var buf: [max_request_len]u8 = undefined;
     const line = try buildRequest(&buf, service, parsed);
@@ -381,4 +390,33 @@ test "a receive-pack request line names the service and sends no version" {
         "0036git-receive-pack /project.git\x00host=127.0.0.1:9501\x00",
         got,
     );
+}
+
+test "pinned addresses dial the list while the request names the url's host" {
+    var listen_address: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var server = try listen_address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "git://pinned.invalid:{d}/r", .{server.socket.address.getPort()});
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    var g = try Git.open(testing.allocator, testing.io, url, .upload_pack, &list);
+    defer g.deinit();
+
+    var peer = try server.accept(testing.io);
+    defer peer.close(testing.io);
+    var read_buf: [256]u8 = undefined;
+    var reader = peer.reader(testing.io, &read_buf);
+    const length_text = try reader.interface.take(4);
+    const total = try std.fmt.parseInt(usize, length_text, 16);
+    const body = try reader.interface.take(total - 4);
+    try testing.expect(std.mem.startsWith(u8, body, "git-upload-pack /r\x00host=pinned.invalid:"));
+}
+
+test "a pinned list that is empty or too long is refused" {
+    const empty: []const std.Io.net.IpAddress = &.{};
+    try testing.expectError(error.ProtocolError, Git.open(testing.allocator, testing.io, "git://pinned.invalid/r", .upload_pack, empty));
+
+    const long: [transport_mod.max_pinned_addresses + 1]std.Io.net.IpAddress = @splat(try .parse("127.0.0.1", 9));
+    try testing.expectError(error.ProtocolError, Git.open(testing.allocator, testing.io, "git://pinned.invalid/r", .upload_pack, &long));
 }

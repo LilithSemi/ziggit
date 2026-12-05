@@ -191,6 +191,9 @@ pub const Ssh = struct {
     /// transport cannot use is `error.AuthRequired`.
     pub fn open(gpa: Allocator, io: std.Io, url: []const u8, options: Options, ssh: SshOptions) Error!Ssh {
         const parsed = try parseUrl(url, ssh.default_user);
+        if (options.addresses) |list| {
+            if (list.len == 0 or list.len > transport_mod.max_pinned_addresses) return error.ProtocolError;
+        }
 
         const cb = options.credentials orelse return error.AuthRequired;
         const cred = cb(options.credentials_ctx, url, parsed.host, .{
@@ -289,6 +292,7 @@ pub const Ssh = struct {
             .peer = .{ .host = state.host, .port = parsed.port },
             .verifier = verifier,
             .user = parsed.user,
+            .dial_addresses = options.addresses orelse &.{},
             .signers = agent_signers,
             .key_location = key_location,
             .key_passphrase = key_passphrase,
@@ -1755,4 +1759,69 @@ fn readKnownHosts(gpa: Allocator, io: std.Io, path: []const u8) KnownHostsError!
         else => return error.KnownHostsUnreadable,
     };
     return opened.text;
+}
+
+const HostRecorder = struct {
+    name: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn decide(ctx: ?*anyopaque, host: []const u8, key_type: []const u8, key: []const u8) bool {
+        _ = key_type;
+        _ = key;
+        const r: *HostRecorder = @ptrCast(@alignCast(ctx.?));
+        r.len = @min(host.len, r.name.len);
+        @memcpy(r.name[0..r.len], host[0..r.len]);
+        return true;
+    }
+};
+
+test "pinned addresses dial the list while the host key check keeps the url's name" {
+    const gpa = testing.allocator;
+    var server: zurl_ssh.test_server = undefined;
+    try server.start(.{
+        .auth = .{ .accept_none = true, .methods = "none" },
+        .connection = .{ .service = .idle, .accept_request = "exec" },
+    });
+    defer server.stop();
+
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ssh://alice@pinned.invalid:{d}/r", .{server.port()});
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    var recorder: HostRecorder = .{};
+    var s = try Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get, .addresses = &list }, .{
+        .verifier = HostRecorder.decide,
+        .verifier_ctx = &recorder,
+    });
+    defer s.deinit();
+
+    try testing.expectEqualStrings("pinned.invalid", recorder.name[0..recorder.len]);
+}
+
+test "a pinned list that is empty or too long is refused" {
+    const gpa = testing.allocator;
+    const Cb = struct {
+        fn get(ctx: ?*anyopaque, url_: []const u8, host: []const u8, allowed: transport_mod.AllowedTypes) ?Credential {
+            _ = ctx;
+            _ = url_;
+            _ = host;
+            _ = allowed;
+            return .{ .none = {} };
+        }
+    };
+    const url = "ssh://alice@pinned.invalid:22/r";
+    const empty: []const std.Io.net.IpAddress = &.{};
+    try testing.expectError(error.ProtocolError, Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get, .addresses = empty }, .{ .verifier = acceptAllVerifier }));
+
+    const long: [transport_mod.max_pinned_addresses + 1]std.Io.net.IpAddress = @splat(try .parse("127.0.0.1", 9));
+    try testing.expectError(error.ProtocolError, Ssh.open(gpa, testing.io, url, .{ .credentials = Cb.get, .addresses = &long }, .{ .verifier = acceptAllVerifier }));
 }

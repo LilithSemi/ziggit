@@ -608,7 +608,7 @@ fn remoteRefs(gpa: Allocator, io: std.Io, env: Env, url: []const u8, diag: *?Dia
             break :blk transportRefs(gpa, ssh.transport(), diag);
         },
         .git_daemon => blk: {
-            var daemon = try ziggit.Git.open(gpa, io, url, .upload_pack);
+            var daemon = try ziggit.Git.open(gpa, io, url, .upload_pack, null);
             defer daemon.deinit();
             break :blk transportRefs(gpa, daemon.transport(), diag);
         },
@@ -1332,7 +1332,7 @@ fn pushOverUrl(
             break :blk ziggit.push(gpa, &repo.odb, repo.odb.format, http.transport(), updates, diag);
         },
         .git_daemon => blk: {
-            var daemon = try ziggit.Git.open(gpa, io, url, .receive_pack);
+            var daemon = try ziggit.Git.open(gpa, io, url, .receive_pack, null);
             defer daemon.deinit();
             break :blk ziggit.push(gpa, &repo.odb, repo.odb.format, daemon.transport(), updates, diag);
         },
