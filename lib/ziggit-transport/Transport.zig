@@ -58,6 +58,10 @@ pub const Options = struct {
     stall_timeout_s: u32 = 300,
     proxy_url: ?[]const u8 = null,
     follow_redirects: u8 = 10,
+    /// Addresses to connect to in place of a lookup of the url's host. The
+    /// url's name keeps the Host header, the TLS name and the certificate
+    /// check. A proxy cannot be given with it.
+    addresses: ?[]const std.Io.net.IpAddress = null,
 };
 
 /// Which git service a transport talks to. Fetch uses `upload_pack` and

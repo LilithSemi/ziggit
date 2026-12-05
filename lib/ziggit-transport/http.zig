@@ -65,6 +65,10 @@ pub const Http = struct {
     /// request. Borrows from `options.proxy_url`, so it lives exactly as
     /// long as `options` does.
     proxy: ?zurl.Transfer.ProxySpec,
+    /// The `connect_to` entry `options.addresses` makes. Its host borrows
+    /// from `base_url`.
+    pin: zurl.Transfer.HostOverride,
+    pinned: bool,
 
     /// Opens no connection. `capabilities` and `command` are what touch
     /// the network; this only prepares the client that will.
@@ -81,6 +85,20 @@ pub const Http = struct {
         else
             null;
 
+        var pin: zurl.Transfer.HostOverride = .{};
+        if (options.addresses) |list| {
+            if (options.proxy_url != null) return error.ConflictingOptions;
+            const uri = std.Uri.parse(owned) catch return error.ProtocolError;
+            const host_text = switch (uri.host orelse return error.ProtocolError) {
+                .raw, .percent_encoded => |text| text,
+            };
+            pin = .{
+                .from_host = std.mem.trim(u8, host_text, "[]"),
+                .from_port = uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80,
+                .to_addresses = list,
+            };
+        }
+
         return .{
             .gpa = gpa,
             .io = io,
@@ -88,6 +106,8 @@ pub const Http = struct {
             .options = options,
             .client = zurl.Client.init(gpa, io),
             .proxy = proxy,
+            .pin = pin,
+            .pinned = options.addresses != null,
         };
     }
 
@@ -140,6 +160,7 @@ pub const Http = struct {
             // proxy the caller named answers for both.
             .proxy = h.proxy,
             .proxy_tls = h.proxy,
+            .connect_to = if (h.pinned) (&h.pin)[0..1] else &.{},
         };
     }
 };
@@ -364,6 +385,10 @@ fn performWithAuth(
 
         var zdiag: zurl.Diagnostics = .{};
         const resp = h.client.perform(current_url, zopts, &zdiag) catch |err| {
+            if (err == error.UnsupportedProtocol) if (zdiag.message) |message| {
+                recordMessage(gpa, diag, message);
+                return error.ProtocolError;
+            };
             return mapZurlError(gpa, err, diag);
         };
 
@@ -1222,4 +1247,65 @@ test "an HTTP transport refuses an ssh key credential and does not retry" {
 
     try testing.expectError(error.UnsupportedKeyType, h.transport().capabilities(gpa, null));
     try testing.expectEqual(@as(usize, 1), server.accepts());
+}
+
+test "pinned addresses dial the list while the url keeps its name" {
+    const gpa = testing.allocator;
+
+    var server: TestServer = undefined;
+    try server.start(&.{okResponse(advertisement_body)});
+    defer server.stop();
+
+    const url = try std.fmt.allocPrint(gpa, "http://pinned.invalid:{d}/repo", .{server.port()});
+    defer gpa.free(url);
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    var h = try Http.open(gpa, testing.io, url, .{ .addresses = &list });
+    defer h.deinit();
+
+    var caps = try h.transport().capabilities(gpa, null);
+    defer caps.deinit(gpa);
+
+    const head = server.requestHead(0).?;
+    try testing.expect(std.mem.startsWith(u8, head, "GET /repo/info/refs?service=git-upload-pack HTTP/1.1\r\n"));
+    const expected_host = try std.fmt.allocPrint(gpa, "host: pinned.invalid:{d}\r\n", .{server.port()});
+    defer gpa.free(expected_host);
+    try testing.expect(std.mem.indexOf(u8, head, expected_host) != null);
+}
+
+test "pinned addresses with a proxy are ConflictingOptions" {
+    const gpa = testing.allocator;
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    const result = Http.open(gpa, testing.io, "http://pinned.invalid/repo", .{
+        .addresses = &list,
+        .proxy_url = "http://127.0.0.1:3128",
+    });
+    try testing.expectError(error.ConflictingOptions, result);
+}
+
+test "a redirect off the pinned address is refused before a second request" {
+    const gpa = testing.allocator;
+
+    var server: TestServer = undefined;
+    try server.start(&.{
+        "HTTP/1.1 302 Found\r\nLocation: http://elsewhere.invalid:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    });
+    defer server.stop();
+
+    const url = try std.fmt.allocPrint(gpa, "http://pinned.invalid:{d}/repo", .{server.port()});
+    defer gpa.free(url);
+
+    const list = [_]std.Io.net.IpAddress{try .parse("127.0.0.1", 0)};
+    var h = try Http.open(gpa, testing.io, url, .{ .addresses = &list });
+    defer h.deinit();
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(error.ProtocolError, h.transport().capabilities(gpa, &diag));
+    try testing.expect(server.requestHead(1) == null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        diag.?.detail.?,
+        "a redirect may not leave the addresses this transfer is pinned to",
+    ) != null);
 }

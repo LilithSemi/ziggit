@@ -41,6 +41,9 @@ pub const Error = error{
     /// later attempt cannot fix and treats as what it is instead: a trust
     /// failure to report, not a flaky connection to retry.
     TlsVerificationFailed,
+    /// Two options were given that cannot hold together, such as pinned
+    /// addresses with a proxy.
+    ConflictingOptions,
 } || Allocator.Error;
 
 /// Whether `err` is worth retrying.
@@ -68,6 +71,7 @@ pub fn isTransient(err: Error) bool {
         error.SshAgentUnavailable,
         error.NoUsableAgentKey,
         error.TlsVerificationFailed,
+        error.ConflictingOptions,
         error.OutOfMemory,
         => false,
     };
@@ -109,6 +113,7 @@ test "isTransient covers every transient name and no permanent one" {
         error.SshAgentUnavailable,
         error.NoUsableAgentKey,
         error.TlsVerificationFailed,
+        error.ConflictingOptions,
         error.OutOfMemory,
     }) |err| {
         try testing.expect(!isTransient(err));
