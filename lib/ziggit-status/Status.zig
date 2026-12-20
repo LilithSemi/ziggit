@@ -40,11 +40,13 @@ const index_mod = @import("ziggit-index");
 const Index = index_mod.Index;
 
 const ignore_mod = @import("ziggit-ignore");
+const repo_mod = @import("ziggit-repo");
 
 pub const Error = error{
     IoFailed,
     CorruptObject,
-} || Odb.Error || index_mod.Error || Allocator.Error;
+    SubmoduleDepthExceeded,
+} || Odb.Error || index_mod.Error || repo_mod.Error || Allocator.Error;
 
 /// How the working tree compares to the index, which is git's second column.
 pub const Worktree = enum { unchanged, modified, deleted };
@@ -61,6 +63,8 @@ pub const Change = struct {
     untracked: bool,
     worktree: Worktree,
     staged: Staged,
+    /// The index contains conflict stages for this path.
+    unmerged: bool = false,
 
     pub fn deinit(c: *Change, gpa: Allocator) void {
         gpa.free(c.path);
@@ -69,7 +73,7 @@ pub const Change = struct {
 };
 
 pub const Result = struct {
-    /// Sorted by path. Owned.
+    /// Tracked changes first, then untracked, each sorted by path. Owned.
     changes: []Change,
 
     pub fn deinit(r: *Result, gpa: Allocator) void {
@@ -96,6 +100,20 @@ pub const Options = struct {
     /// The tree HEAD points at, or null for an unborn branch, where every
     /// index entry is newly added.
     head_tree: ?Oid = null,
+    /// Include conflicts and gitlink changes, and collapse untracked
+    /// repositories to a single path ending in '/'.
+    git_compatible: bool = false,
+    /// Add exclude sources to each submodule's own matcher. Paths in the
+    /// matcher are relative to the submodule. The hook runs before its
+    /// info/exclude and .gitignore files are loaded.
+    submodule_excludes: ?SubmoduleExcludes = null,
+};
+
+pub const SubmoduleExcludes = struct {
+    context: ?*anyopaque = null,
+    /// path is relative to the original status worktree, including when
+    /// inspecting submodules within submodules. All arguments are borrowed.
+    apply: *const fn (context: ?*anyopaque, path: []const u8, layout: repo_mod.Layout, matcher: *ignore_mod.Matcher) ignore_mod.Error!void,
 };
 
 /// Allocation budget for one tree object. A defensive ceiling, not a spec
@@ -114,6 +132,20 @@ pub fn status(
     options: Options,
     diag: ?*?Diagnostic,
 ) Error!Result {
+    return statusAt(gpa, io, work_tree, odb, index, f, diag, .{ .options = options });
+}
+
+fn statusAt(
+    gpa: Allocator,
+    io: std.Io,
+    work_tree: std.Io.Dir,
+    odb: *Odb,
+    index: Index,
+    f: Format,
+    diag: ?*?Diagnostic,
+    context: WalkContext,
+) Error!Result {
+    const options = context.options;
     // Every path any of the three sides knows about, and what each side says.
     var paths: std.StringArrayHashMapUnmanaged(Sides) = .empty;
     defer {
@@ -122,17 +154,20 @@ pub fn status(
     }
 
     for (index.entries) |e| {
-        // An unmerged entry is a conflict, not a comparison this makes.
-        if (e.stage != .merged) continue;
-        const owned = try gpa.dupe(u8, e.path);
-        errdefer gpa.free(owned);
-        const gop = try paths.getOrPut(gpa, owned);
-        if (gop.found_existing) {
-            gpa.free(owned);
-        } else {
-            gop.value_ptr.* = .{};
+        if (e.stage != .merged and !options.git_compatible) continue;
+        if (options.git_compatible) {
+            var end = std.mem.indexOfScalar(u8, e.path, '/');
+            while (end) |slash| : (end = std.mem.indexOfScalarPos(u8, e.path, slash + 1, '/')) {
+                (try getSides(gpa, &paths, e.path[0..slash])).has_index_descendant = true;
+            }
         }
-        gop.value_ptr.index = .{
+        const sides = try getSides(gpa, &paths, e.path);
+        if (e.stage != .merged) {
+            sides.unmerged = true;
+            sides.conflicted_gitlink = sides.conflicted_gitlink or e.mode == .gitlink;
+            continue;
+        }
+        sides.index = .{
             .oid = e.oid,
             .mode = e.mode,
             .size = e.size,
@@ -141,11 +176,11 @@ pub fn status(
     }
 
     if (options.head_tree) |tree_oid| {
-        try collectTree(gpa, odb, tree_oid, "", &paths, diag);
+        try collectTree(gpa, odb, tree_oid, "", &paths, options.git_compatible, diag);
     }
 
     var path_buf: [4096]u8 = undefined;
-    try collectWorktree(gpa, io, work_tree, &path_buf, 0, &paths, options);
+    try collectWorktree(gpa, io, work_tree, &path_buf, 0, &paths, context);
 
     var changes: std.ArrayList(Change) = .empty;
     errdefer {
@@ -154,8 +189,8 @@ pub fn status(
     }
 
     for (paths.keys(), paths.values()) |path, sides| {
-        const decided = try decide(io, work_tree, f, path, sides, index.file_stat);
-        if (decided.untracked == false and decided.worktree == .unchanged and decided.staged == .unchanged) continue;
+        const decided = try decide(io, work_tree, f, path, sides, index.file_stat, options.git_compatible);
+        if (!sides.unmerged and !decided.untracked and decided.worktree == .unchanged and decided.staged == .unchanged) continue;
         const owned = try gpa.dupe(u8, path);
         errdefer gpa.free(owned);
         try changes.append(gpa, .{
@@ -163,6 +198,7 @@ pub fn status(
             .untracked = decided.untracked,
             .worktree = decided.worktree,
             .staged = decided.staged,
+            .unmerged = sides.unmerged,
         });
     }
 
@@ -195,7 +231,19 @@ const Sides = struct {
     head: ?Entry = null,
     index: ?Entry = null,
     worktree: ?WorktreeFile = null,
+    unmerged: bool = false,
+    conflicted_gitlink: bool = false,
+    has_index_descendant: bool = false,
+    untracked_repository: bool = false,
+    gitlink_worktree: ?Worktree = null,
 };
+
+fn getSides(gpa: Allocator, paths: *std.StringArrayHashMapUnmanaged(Sides), path: []const u8) Allocator.Error!*Sides {
+    if (paths.getPtr(path)) |sides| return sides;
+    const owned = try gpa.dupe(u8, path);
+    errdefer gpa.free(owned);
+    return (try paths.getOrPutValue(gpa, owned, .{})).value_ptr;
+}
 
 const WorktreeFile = struct {
     size: u64,
@@ -212,10 +260,12 @@ fn decide(
     path: []const u8,
     sides: Sides,
     index_stat: ?index_mod.Stat,
+    git_compatible: bool,
 ) Error!Decided {
+    if (sides.unmerged) return .{ .untracked = false, .worktree = .unchanged, .staged = .unchanged };
     // Neither the index nor HEAD has ever heard of it.
     if (sides.index == null and sides.head == null) {
-        return .{ .untracked = sides.worktree != null, .worktree = .unchanged, .staged = .unchanged };
+        return .{ .untracked = sides.worktree != null or sides.untracked_repository, .worktree = .unchanged, .staged = .unchanged };
     }
 
     const staged: Staged = blk: {
@@ -227,17 +277,22 @@ fn decide(
 
     const worktree: Worktree = blk: {
         const idx = sides.index orelse break :blk .unchanged;
+        if (sides.gitlink_worktree) |state| break :blk state;
         const wt = sides.worktree orelse break :blk .deleted;
         const racily_clean = isRacilyClean(idx, index_stat);
         if (wt.mode != idx.mode) break :blk .modified;
-        // Size is the cheap discriminator and settles most files.
-        if (wt.size != idx.size) break :blk .modified;
+        // A zero size can also come from staging without a stat cache.
+        if (wt.size != idx.size and !(git_compatible and idx.size == 0)) break :blk .modified;
         // Then the stat cache: a file whose mtime still matches what the
         // index recorded has not been written since, so its content needs
         // no reading. This is what keeps `status` proportional to what
         // changed rather than to how much the repository tracks.
-        if (!racily_clean and statUnchanged(idx.stat, wt.stat)) break :blk .unchanged;
-        const actual = try hashWorktreeFile(io, work_tree, f, path);
+        if (wt.size == idx.size and !racily_clean and statUnchanged(idx.stat, wt.stat)) break :blk .unchanged;
+        const actual = if (git_compatible and wt.mode == .symlink) actual: {
+            var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const len = work_tree.readLink(io, path, &target) catch return error.IoFailed;
+            break :actual object_mod.loose.hash(f, .blob, target[0..len]);
+        } else try hashWorktreeFile(io, work_tree, f, path);
         break :blk if (actual.eql(idx.oid)) .unchanged else .modified;
     };
 
@@ -318,6 +373,7 @@ fn collectTree(
     tree_oid: Oid,
     prefix: []const u8,
     paths: *std.StringArrayHashMapUnmanaged(Sides),
+    include_gitlinks: bool,
     diag: ?*?Diagnostic,
 ) Error!void {
     const bytes = try odb.readAlloc(gpa, tree_oid, max_tree_len, diag);
@@ -336,28 +392,28 @@ fn collectTree(
             try std.fmt.allocPrint(gpa, "{s}/{s}", .{ prefix, e.name });
         errdefer gpa.free(full);
 
-        switch (e.mode) {
-            .tree => {
-                // On an error the `errdefer` above frees it. A `defer` here
-                // would free it as well.
-                try collectTree(gpa, odb, e.oid, full, paths, diag);
+        if (e.mode == .tree) {
+            try collectTree(gpa, odb, e.oid, full, paths, include_gitlinks, diag);
+            gpa.free(full);
+        } else if (e.mode == .gitlink and !include_gitlinks) {
+            gpa.free(full);
+        } else {
+            const gop = try paths.getOrPut(gpa, full);
+            if (gop.found_existing) {
                 gpa.free(full);
-            },
-            // A gitlink names a commit in another repository and is not a
-            // file here, so it is not one of this comparison's paths.
-            .gitlink => gpa.free(full),
-            .blob, .blob_executable, .symlink => {
-                const gop = try paths.getOrPut(gpa, full);
-                if (gop.found_existing) {
-                    gpa.free(full);
-                } else {
-                    gop.value_ptr.* = .{};
-                }
-                gop.value_ptr.head = .{ .oid = e.oid, .mode = e.mode, .size = 0 };
-            },
+            } else {
+                gop.value_ptr.* = .{};
+            }
+            gop.value_ptr.head = .{ .oid = e.oid, .mode = e.mode, .size = 0 };
         }
     }
 }
+
+const WalkContext = struct {
+    options: Options,
+    prefix: []const u8 = "",
+    depth: usize = 0,
+};
 
 fn collectWorktree(
     gpa: Allocator,
@@ -366,8 +422,9 @@ fn collectWorktree(
     path_buf: *[4096]u8,
     path_len: usize,
     paths: *std.StringArrayHashMapUnmanaged(Sides),
-    options: Options,
+    context: WalkContext,
 ) Error!void {
+    const options = context.options;
     var restore_to: usize = 0;
     if (options.ignore) |m| {
         restore_to = m.sourceCount();
@@ -387,18 +444,37 @@ fn collectWorktree(
 
         @memcpy(path_buf[path_len .. path_len + entry.name.len], entry.name);
         var len = path_len + entry.name.len;
+        const path = path_buf[0..len];
+        const sides = if (options.git_compatible) paths.getPtr(path) else null;
+        const indexed = if (sides) |s| s.index else null;
+        const tracked = if (sides) |s| s.index != null or s.unmerged or s.has_index_descendant else false;
 
         if (options.ignore) |m| {
-            if (m.isIgnored(path_buf[0..len], entry.kind == .directory)) continue;
+            if (!tracked and m.isIgnored(path, entry.kind == .directory)) continue;
         }
 
         switch (entry.kind) {
             .directory => {
-                path_buf[len] = '/';
-                len += 1;
                 var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch return error.IoFailed;
                 defer sub.close(io);
-                try collectWorktree(gpa, io, sub, path_buf, len, paths, options);
+                if (sides) |s| {
+                    if (s.conflicted_gitlink) continue;
+                    if (indexed != null and indexed.?.mode == .gitlink) {
+                        s.gitlink_worktree = try inspectGitlink(gpa, io, sub, path, indexed.?.oid, context);
+                        continue;
+                    }
+                }
+                path_buf[len] = '/';
+                len += 1;
+                if (options.git_compatible and !tracked) {
+                    if (try repo_mod.discoverWorktree(gpa, io, sub)) |found| {
+                        var layout = found;
+                        layout.deinit(io);
+                        (try getSides(gpa, paths, path_buf[0..len])).untracked_repository = true;
+                        continue;
+                    }
+                }
+                try collectWorktree(gpa, io, sub, path_buf, len, paths, context);
             },
             .file, .sym_link => {
                 const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch return error.IoFailed;
@@ -409,15 +485,8 @@ fn collectWorktree(
                 else
                     .blob;
 
-                const owned = try gpa.dupe(u8, path_buf[0..len]);
-                errdefer gpa.free(owned);
-                const gop = try paths.getOrPut(gpa, owned);
-                if (gop.found_existing) {
-                    gpa.free(owned);
-                } else {
-                    gop.value_ptr.* = .{};
-                }
-                gop.value_ptr.worktree = .{
+                const file_sides = try getSides(gpa, paths, path);
+                file_sides.worktree = .{
                     .size = stat.size,
                     .mode = mode,
                     .stat = index_mod.statFromFile(stat),
@@ -426,6 +495,69 @@ fn collectWorktree(
             else => {},
         }
     }
+}
+
+fn inspectGitlink(
+    gpa: Allocator,
+    io: std.Io,
+    worktree: std.Io.Dir,
+    path: []const u8,
+    indexed_oid: Oid,
+    context: WalkContext,
+) Error!Worktree {
+    var layout = (try repo_mod.discoverWorktree(gpa, io, worktree)) orelse return .unchanged;
+    var repo = repo_mod.Repository.open(gpa, io, layout, .{}, null) catch |err| {
+        layout.deinit(io);
+        return err;
+    };
+    defer repo.deinit();
+
+    const head = repo.head(null) catch |err| switch (err) {
+        error.RefNotFound => return .modified,
+        else => return err,
+    };
+    if (!head.eql(indexed_oid)) return .modified;
+    if (context.depth == 64) return error.SubmoduleDepthExceeded;
+
+    var index = Index.open(gpa, io, repo.layout.git_dir, repo.format) catch |err| switch (err) {
+        error.IndexNotFound => Index{ .gpa = gpa, .entries = &.{} },
+        else => return err,
+    };
+    defer index.deinit();
+
+    const bytes = try repo.odb.readAlloc(gpa, head, max_tree_len, null);
+    defer gpa.free(bytes);
+    var commit = object_mod.Commit.parse(gpa, repo.format, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.CorruptCommit => return error.CorruptObject,
+    };
+    defer commit.deinit(gpa);
+
+    const full_path = if (context.prefix.len == 0)
+        try gpa.dupe(u8, path)
+    else
+        try std.fmt.allocPrint(gpa, "{s}/{s}", .{ context.prefix, path });
+    defer gpa.free(full_path);
+
+    var matcher = ignore_mod.Matcher.init(gpa);
+    defer matcher.deinit();
+    if (context.options.submodule_excludes) |excludes| {
+        try excludes.apply(excludes.context, full_path, repo.layout, &matcher);
+    }
+    try matcher.addFile(io, repo.layout.common_dir, "info/exclude", "");
+
+    var result = try statusAt(gpa, io, worktree, &repo.odb, index, repo.format, null, .{
+        .options = .{
+            .head_tree = commit.tree,
+            .ignore = &matcher,
+            .git_compatible = true,
+            .submodule_excludes = context.options.submodule_excludes,
+        },
+        .prefix = full_path,
+        .depth = context.depth + 1,
+    });
+    defer result.deinit(gpa);
+    return if (result.isClean()) .unchanged else .modified;
 }
 
 const testing = std.testing;
@@ -796,4 +928,151 @@ test "a path whose inode changed is hashed even with every timestamp intact" {
 
     try testing.expectEqual(@as(usize, 1), result.changes.len);
     try testing.expectEqual(Worktree.modified, result.changes[0].worktree);
+}
+
+const GitOracle = struct {
+    fn run(dir: std.Io.Dir, args: []const []const u8) ![]u8 {
+        const gpa = testing.allocator;
+        const argv = try std.mem.concat(gpa, []const u8, &.{
+            &.{ "git", "--no-optional-locks", "-c", "user.name=Status Test", "-c", "user.email=status@example.invalid", "-c", "commit.gpgsign=false" },
+            args,
+        });
+        defer gpa.free(argv);
+        const process = try std.process.run(gpa, testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+        defer gpa.free(process.stderr);
+        errdefer gpa.free(process.stdout);
+        if (!process.term.success()) {
+            std.debug.print("git {s}: {s}\n", .{ args[0], process.stderr });
+            return error.GitCommandFailed;
+        }
+        return process.stdout;
+    }
+
+    fn command(dir: std.Io.Dir, args: []const []const u8) !void {
+        testing.allocator.free(try run(dir, args));
+    }
+
+    fn expectParity(dir: std.Io.Dir, repo: *repo_mod.Repository, head_tree: Oid) !void {
+        const expected = try run(dir, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames" });
+        defer testing.allocator.free(expected);
+        try expectStatus(dir, repo, head_tree, null, expected);
+    }
+
+    fn expectStatus(dir: std.Io.Dir, repo: *repo_mod.Repository, head_tree: Oid, excludes: ?SubmoduleExcludes, expected: []const u8) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var index = try Index.open(gpa, io, repo.layout.git_dir, repo.format);
+        defer index.deinit();
+        var matcher = ignore_mod.Matcher.init(gpa);
+        defer matcher.deinit();
+        var result = try status(gpa, io, dir, &repo.odb, index, repo.format, .{
+            .head_tree = head_tree,
+            .ignore = &matcher,
+            .git_compatible = true,
+            .submodule_excludes = excludes,
+        }, null);
+        defer result.deinit(gpa);
+
+        var records = std.mem.tokenizeScalar(u8, expected, 0);
+        for (result.changes) |change| {
+            const record = records.next() orelse {
+                std.debug.print("Unexpected status path: {s}\n", .{change.path});
+                return error.TestUnexpectedResult;
+            };
+            try testing.expectEqualStrings(record[3..], change.path);
+            try testing.expectEqual(std.mem.eql(u8, record[0..2], "??"), change.untracked);
+            try testing.expectEqual(std.mem.eql(u8, record[0..2], "UU"), change.unmerged);
+        }
+        if (records.next()) |missing| {
+            std.debug.print("Missing status record: {s}\n", .{missing});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    fn addExcludes(_: ?*anyopaque, path: []const u8, _: repo_mod.Layout, matcher: *ignore_mod.Matcher) ignore_mod.Error!void {
+        if (std.mem.eql(u8, path, "sub")) try matcher.addText("/local-only\n", "");
+    }
+};
+
+test "Git-compatible status matches porcelain paths and tracked status" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+
+    GitOracle.command(dir, &.{ "init", "-q", "--object-format=sha1" }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    try GitOracle.command(dir, &.{ "init", "-q", "--separate-git-dir=.git/sub-store", "sub" });
+    var sub = try dir.openDir(io, "sub", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "tracked", .data = "original\n" });
+    try sub.symLink(io, "missing-target", "symlink", .{});
+    try GitOracle.command(sub, &.{ "add", "tracked", "symlink" });
+    try GitOracle.command(sub, &.{ "commit", "-qm", "initial submodule" });
+    try dir.writeFile(io, .{ .sub_path = "conflict", .data = "original\n" });
+    try GitOracle.command(dir, &.{ "add", "conflict", "sub" });
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "/sub/\n/ignored/\n" });
+    try GitOracle.command(dir, &.{ "add", ".gitignore" });
+    try GitOracle.command(dir, &.{ "commit", "-qm", "initial parent" });
+
+    var layout = try repo_mod.discover(gpa, io, dir, .{}, null);
+    var repo = repo_mod.Repository.open(gpa, io, layout, .{}, null) catch |err| {
+        layout.deinit(io);
+        return err;
+    };
+    defer repo.deinit();
+    const head = try repo.head(null);
+    const bytes = try repo.odb.readAlloc(gpa, head, max_tree_len, null);
+    defer gpa.free(bytes);
+    var commit = try object_mod.Commit.parse(gpa, repo.format, bytes);
+    defer commit.deinit(gpa);
+
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try sub.writeFile(io, .{ .sub_path = "tracked", .data = "edited\n" });
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try GitOracle.command(sub, &.{ "add", "tracked" });
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try GitOracle.command(sub, &.{ "reset", "-q", "--hard", "HEAD" });
+
+    try sub.writeFile(io, .{ .sub_path = "local-only", .data = "" });
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try dir.writeFile(io, .{ .sub_path = ".git/sub-store/info/exclude", .data = "/local-only\n" });
+    const excluded = try GitOracle.run(dir, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames" });
+    defer gpa.free(excluded);
+    try GitOracle.expectStatus(dir, &repo, commit.tree, null, excluded);
+    try dir.deleteFile(io, ".git/sub-store/info/exclude");
+    try GitOracle.expectStatus(dir, &repo, commit.tree, .{ .apply = GitOracle.addExcludes }, excluded);
+    try sub.deleteFile(io, "local-only");
+
+    try GitOracle.command(sub, &.{ "commit", "-qm", "advanced submodule", "--allow-empty" });
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try GitOracle.command(sub, &.{ "reset", "-q", "--hard", "HEAD^" });
+
+    try sub.rename(".git", repo.layout.git_dir, "saved-gitfile", io);
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try repo.layout.git_dir.rename("saved-gitfile", sub, ".git", io);
+    try dir.rename("sub", repo.layout.git_dir, "saved-sub", io);
+    try GitOracle.expectParity(dir, &repo, commit.tree);
+    try repo.layout.git_dir.rename("saved-sub", dir, "sub", io);
+
+    try GitOracle.command(dir, &.{ "init", "-q", "embedded" });
+    try GitOracle.command(dir, &.{ "init", "-q", "--separate-git-dir=.git/linked-store", "linked" });
+    try GitOracle.command(dir, &.{ "init", "-q", "ignored" });
+    try dir.writeFile(io, .{ .sub_path = "embedded/descendant", .data = "" });
+    try dir.writeFile(io, .{ .sub_path = "linked/descendant", .data = "" });
+    try dir.writeFile(io, .{ .sub_path = "untracked\nfile", .data = "" });
+
+    var index = try Index.open(gpa, io, repo.layout.git_dir, repo.format);
+    defer index.deinit();
+    const original = index.find("conflict").?;
+    var stages = [_]index_mod.Entry{ original, original, original, index.find("sub").?, index.find(".gitignore").? };
+    stages[0].stage = .base;
+    stages[1].stage = .ours;
+    stages[2].stage = .theirs;
+    const conflicted: Index = .{ .gpa = gpa, .entries = &stages };
+    try index_mod.write(conflicted, io, repo.layout.git_dir, repo.format);
+    try GitOracle.expectParity(dir, &repo, commit.tree);
 }

@@ -128,6 +128,7 @@ pub const status = @import("ziggit-status").status;
 pub const StatusResult = @import("ziggit-status").Result;
 pub const StatusChange = @import("ziggit-status").Change;
 pub const StatusOptions = @import("ziggit-status").Options;
+pub const StatusSubmoduleExcludes = @import("ziggit-status").SubmoduleExcludes;
 
 // Structured changes between blobs, trees, or commits. A caller rendering a
 // review can consume hunks directly or ask the result to write unified text.

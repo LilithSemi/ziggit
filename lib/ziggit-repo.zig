@@ -9,6 +9,7 @@
 
 const discover_mod = @import("ziggit-repo/discover.zig");
 pub const discover = discover_mod.discover;
+pub const discoverWorktree = discover_mod.discoverWorktree;
 pub const DiscoverOptions = discover_mod.DiscoverOptions;
 
 const layout_mod = @import("ziggit-repo/Layout.zig");

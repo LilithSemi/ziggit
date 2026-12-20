@@ -311,6 +311,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     addModuleTests(b, test_step, repo);
+    status.addImport("ziggit-repo", repo);
 
     // Revision resolution and commit graph walking: a revision string to
     // an object id, peeling an annotated tag, and walking the commit

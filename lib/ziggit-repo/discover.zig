@@ -139,6 +139,33 @@ const GitEntry = union(enum) {
     file: []u8,
 };
 
+/// Opens the repository rooted at `dir` through its own .git entry.
+/// An ordinary directory returns null, without searching its parents.
+pub fn discoverWorktree(gpa: Allocator, io: std.Io, dir: std.Io.Dir) Error!?Layout {
+    const entry = findGitEntry(gpa, io, dir, null) catch |err| switch (err) {
+        error.CorruptGitFile => return null,
+        else => return err,
+    } orelse return null;
+    defer switch (entry) {
+        .file => |path| gpa.free(path),
+        .directory => {},
+    };
+    const worktree = dupDir(io, dir) catch return error.IoFailed;
+    var layout = (switch (entry) {
+        .directory => buildFromGitDirEntry(gpa, io, worktree, null),
+        .file => |path| buildFromGitFile(gpa, io, worktree, path, null),
+    }) catch |err| switch (err) {
+        error.NotARepository, error.CorruptGitFile => return null,
+        else => return err,
+    };
+    errdefer layout.deinit(io);
+    if (!try hasGitDirectories(io, layout.git_dir, layout.common_dir)) {
+        layout.deinit(io);
+        return null;
+    }
+    return layout;
+}
+
 /// Checks `dir` for its own `.git` entry, without opening it as anything
 /// more than a stat: the real open, and the ownership decision that comes
 /// with it, belongs to whichever `build*` function handles the result.
@@ -195,19 +222,23 @@ fn reportCorruptGitFile(diag: ?*?Diagnostic, gpa: Allocator, path: []const u8) v
 /// no config to consult yet, since reading config is `Repository.open`'s
 /// job.
 fn looksLikeBareGitDir(io: std.Io, dir: std.Io.Dir) Error!bool {
-    const head_stat = dir.statFile(io, "HEAD", .{}) catch |err| switch (err) {
+    return hasGitDirectories(io, dir, dir);
+}
+
+fn hasGitDirectories(io: std.Io, git_dir: std.Io.Dir, common_dir: std.Io.Dir) Error!bool {
+    const head_stat = git_dir.statFile(io, "HEAD", .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return error.IoFailed,
     };
     if (head_stat.kind != .file) return false;
 
-    var objects_dir = dir.openDir(io, "objects", .{}) catch |err| switch (err) {
+    var objects_dir = common_dir.openDir(io, "objects", .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return error.IoFailed,
     };
     objects_dir.close(io);
 
-    var refs_dir = dir.openDir(io, "refs", .{}) catch |err| switch (err) {
+    var refs_dir = common_dir.openDir(io, "refs", .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return error.IoFailed,
     };
