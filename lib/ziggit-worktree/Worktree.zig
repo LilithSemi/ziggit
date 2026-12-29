@@ -357,12 +357,18 @@ fn readWorktreePath(gpa: Allocator, io: std.Io, admin: std.Io.Dir) Error![]u8 {
     return gpa.dupe(u8, worktreeOf(dotgit));
 }
 
-/// The `.git` file path that `gitdir` names, owned by the caller. Null when
-/// the file cannot be read.
+/// The `.git` file path that `gitdir` names, resolved to an absolute path
+/// when `extensions.relativeWorktrees` stores it relative to `admin`.
+/// Owned by the caller. Null when the file cannot be read or is empty.
 fn readGitdirFile(gpa: Allocator, io: std.Io, admin: std.Io.Dir) Error!?[]u8 {
     const raw = try tryReadFile(gpa, io, admin, "gitdir", std.Io.Dir.max_path_bytes) orelse return null;
     defer gpa.free(raw);
-    return try gpa.dupe(u8, std.mem.trim(u8, raw, " \t\r\n"));
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) return try gpa.dupe(u8, trimmed);
+    var admin_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const admin_len = admin.realPath(io, &admin_buf) catch return null;
+    return try std.fs.path.resolve(gpa, &.{ admin_buf[0..admin_len], trimmed });
 }
 
 fn worktreeOf(dotgit: []const u8) []const u8 {
@@ -1025,4 +1031,50 @@ test "add succeeds when the repository has no config.worktree" {
     try add(gpa, io, &fx.repo, "w", worktree, commit_oid, .{}, null);
 
     try testing.expectError(error.FileNotFound, fx.repo.layout.common_dir.statFile(io, "worktrees/w/config.worktree", .{}));
+}
+
+test "list, prune, and remove resolve relative gitdir paths under extensions.relativeWorktrees" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+
+    const blob_oid = try fx.repo.odb.write(.blob, "hello\n", null);
+    var entries = [_]Tree.Entry{.{ .mode = .blob, .name = "greeting.txt", .oid = blob_oid }};
+    const tree_oid = try writeTree(gpa, &fx.repo.odb, &entries);
+    const commit_oid = try writeCommit(gpa, &fx.repo.odb, tree_oid);
+
+    try fx.tmp.dir.createDirPath(io, "w");
+    const worktree = try fx.tmp.dir.openDir(io, "w", .{ .iterate = true });
+    defer worktree.close(io);
+    try add(gpa, io, &fx.repo, "w", worktree, commit_oid, .{}, null);
+
+    // Rewrite both link files to relative paths, matching git 2.48+ with
+    // extensions.relativeWorktrees = true.
+    try fx.repo.layout.common_dir.writeFile(io, .{
+        .sub_path = "worktrees/w/gitdir",
+        .data = "../../../w/.git\n",
+    });
+    try worktree.writeFile(io, .{
+        .sub_path = ".git",
+        .data = "gitdir: ../main/.git/worktrees/w\n",
+    });
+
+    var expected_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const expected_len = try worktree.realPath(io, &expected_buf);
+    const expected_path = expected_buf[0..expected_len];
+
+    const listed = try list(gpa, io, &fx.repo);
+    defer freeList(gpa, listed);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("w", listed[0].name);
+    try testing.expectEqualStrings(expected_path, listed[0].path);
+
+    // A live relative worktree must not be pruned.
+    try testing.expectEqual(@as(u32, 0), try prune(gpa, io, &fx.repo));
+
+    // And remove must find and delete it through the relative gitdir.
+    try remove(gpa, io, &fx.repo, "w", .{}, null);
+    try testing.expectError(error.FileNotFound, fx.repo.layout.common_dir.openDir(io, "worktrees/w", .{}));
+    try testing.expectError(error.FileNotFound, fx.tmp.dir.openDir(io, "w", .{}));
 }

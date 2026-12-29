@@ -45,7 +45,7 @@ pub const Error = error{
 /// `hasUnknownExtension` refuses anything else when
 /// `core.repositoryformatversion` is 1, rather than silently ignoring an
 /// extension it does not know how to honour.
-const known_extensions = [_][]const u8{"objectformat"};
+const known_extensions = [_][]const u8{ "objectformat", "relativeworktrees" };
 
 pub const Repository = struct {
     /// Owned. Freed by `deinit`, which calls `layout.deinit`.
@@ -711,6 +711,23 @@ test "open refuses an unknown entry under extensions when the format version is 
     var layout = try discover(gpa, io, tmp.dir, .{}, null);
     defer layout.deinit(io);
     try std.testing.expectError(error.UnsupportedExtension, Repository.open(gpa, io, layout, .{}, null));
+}
+
+test "open accepts extensions.relativeWorktrees when the format version is 1" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try buildMinimalRepo(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "config",
+        .data = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trelativeWorktrees = true\n",
+    });
+
+    const layout = try discover(gpa, io, tmp.dir, .{}, null);
+    var repo = try Repository.open(gpa, io, layout, .{}, null);
+    defer repo.deinit();
+    try std.testing.expectEqual(Format.sha1, repo.format);
 }
 
 test "open on a bare repository has a null work_tree and is_bare true" {
